@@ -73,6 +73,15 @@ def _store_payload(store: Store, product_count: Optional[int] = None) -> Dict[st
         "appearance": appearance,
         "settings": saved_design.get("settings") or {},
     }
+    payment_methods = store.payment_methods if isinstance(store.payment_methods, dict) else {}
+    paynow = payment_methods.get("Paynow") or payment_methods.get("paynow") or {}
+    paynow_fields = paynow.get("fields") or {} if isinstance(paynow, dict) else {}
+    paynow_enabled = bool(
+        isinstance(paynow, dict) and paynow.get("enabled")
+        and (paynow_fields.get("integration_id") or paynow_fields.get("Integration ID"))
+        and (paynow_fields.get("integration_key") or paynow_fields.get("Integration Key"))
+        and any(isinstance(value, dict) and value.get("enabled") for key, value in payment_methods.items() if key.lower() != "paynow")
+    )
     return {
         "id": str(store.id),
         "name": store.store_name,
@@ -91,6 +100,8 @@ def _store_payload(store: Store, product_count: Optional[int] = None) -> Dict[st
         "delivery_enabled": bool(store.delivery_enabled),
         "pickup_enabled": bool(store.pickup_enabled),
         "delivery_fee": store.delivery_fee,
+        "paynow_enabled": paynow_enabled,
+        "payment_options": [key for key, value in payment_methods.items() if key.lower() != "paynow" and isinstance(value, dict) and value.get("enabled")],
         "product_count": product_count if product_count is not None else 0,
     }
 

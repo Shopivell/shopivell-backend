@@ -189,6 +189,8 @@ class PublicOrderCreate(BaseModel):
     delivery_method: str = "delivery"  # "delivery" or "pickup"
     delivery_address: Optional[str] = None
     delivery_city: Optional[str] = None
+    billing_address: Optional[str] = None
+    billing_city: Optional[str] = None
     delivery_fee: float = 0
     discount_code: Optional[str] = None
     discount_amount: float = 0
@@ -791,6 +793,10 @@ async def create_public_order(
                 notes_parts.append(f"Address: {order_data.delivery_address}")
             if order_data.delivery_city:
                 notes_parts.append(f"City: {order_data.delivery_city}")
+        if order_data.billing_address:
+            notes_parts.append(f"Billing address: {order_data.billing_address}")
+        if order_data.billing_city:
+            notes_parts.append(f"Billing city: {order_data.billing_city}")
         if order_data.email:
             notes_parts.append(f"Email: {order_data.email}")
         if order_data.special_request:
@@ -840,3 +846,127 @@ async def create_public_order(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Error creating order: {str(e)}"
         )
+
+
+def _store_paynow(store: Store, order_number: str):
+    """Build the Paynow client from this store's saved credentials, never global keys."""
+    methods = store.payment_methods if isinstance(store.payment_methods, dict) else {}
+    config = methods.get("Paynow") or methods.get("paynow") or {}
+    fields = config.get("fields") or {} if isinstance(config, dict) else {}
+    selected = [key for key, value in methods.items() if key.lower() != "paynow" and isinstance(value, dict) and value.get("enabled")]
+    integration_id = str(fields.get("integration_id") or fields.get("Integration ID") or "").strip()
+    integration_key = str(fields.get("integration_key") or fields.get("Integration Key") or "").strip()
+    if not integration_id or not integration_key or not selected:
+        raise HTTPException(status_code=400, detail="This store has not completed its Paynow setup or enabled a payment method")
+    try:
+        from paynow import Paynow
+        return Paynow(
+            integration_id,
+            integration_key,
+            f"https://storefront.shopivell.com/store/{store.id}/checkout?paynow_order={order_number}",
+            "https://api.shopivell.com/v1/api/orders/public/paynow/callback",
+        ), integration_key
+    except ImportError as exc:
+        logger.exception("Paynow SDK is missing")
+        raise HTTPException(status_code=503, detail="Paynow checkout is temporarily unavailable") from exc
+
+
+@order_router.post("/public/paynow")
+async def create_public_paynow_order(order_data: PublicOrderCreate, db: Session = Depends(get_db)):
+    """Create the verified public order, then start a hosted Paynow checkout."""
+    order = await create_public_order(order_data, db)
+    store = db.query(Store).filter(Store.id == order.store_id).first()
+    paynow, _ = _store_paynow(store, order.order_number)
+    payment = paynow.create_payment(f"Shopivell order {order.order_number}", order_data.email or f"{order_data.phone}@storefront.shopivell.com")
+    payment.add(f"Order {order.order_number}", float(order.total_amount))
+    try:
+        response = paynow.send(payment)
+    except Exception as exc:
+        logger.exception("Paynow initiation failed for storefront order %s", order.order_number)
+        raise HTTPException(status_code=502, detail="Paynow could not start checkout. Please try again or contact the store.") from exc
+    if not getattr(response, "success", False) or not getattr(response, "redirect_url", None) or not getattr(response, "poll_url", None):
+        logger.warning("Paynow rejected storefront order %s: %s", order.order_number, getattr(response, "error", "unknown error"))
+        raise HTTPException(status_code=502, detail="Paynow could not start checkout. Please check the store's Paynow integration settings.")
+    import json
+    order.payment_method = "paynow"
+    order.payment_status = "pending"
+    order.transaction_id = str(getattr(response, "payment_reference", "") or "")[:100] or None
+    order.tracking_info = json.dumps({"paynow_poll_url": response.poll_url})
+    db.commit()
+    return {"order_number": order.order_number, "redirect_url": response.redirect_url, "payment_status": "pending"}
+
+
+@order_router.post("/public/paynow/callback")
+async def storefront_paynow_callback(request: Request, db: Session = Depends(get_db)):
+    """Verify Paynow's signed result using the integration key for the order's store."""
+    import hashlib
+    import hmac
+    from urllib.parse import parse_qsl
+    try:
+        fields = parse_qsl((await request.body()).decode("utf-8"), keep_blank_values=True, strict_parsing=True)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid Paynow callback")
+    names = [key.lower() for key, _ in fields]
+    if names.count("hash") != 1 or len(names) != len(set(names)):
+        raise HTTPException(status_code=400, detail="Invalid Paynow callback")
+    data = {key.lower(): value for key, value in fields}
+    reference = data.get("reference", "")
+    order_number = reference.removeprefix("Order ").strip()
+    order = db.query(CustomerOrder).filter(CustomerOrder.order_number == order_number).with_for_update().first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    store = db.query(Store).filter(Store.id == order.store_id).first()
+    _, integration_key = _store_paynow(store, order_number)
+    expected_hash = hashlib.sha512(("".join(value for key, value in fields if key.lower() != "hash") + integration_key).encode()).hexdigest().upper()
+    if not hmac.compare_digest(expected_hash, data.get("hash", "").upper()):
+        raise HTTPException(status_code=403, detail="Invalid Paynow signature")
+    try:
+        from decimal import Decimal, InvalidOperation
+        received = Decimal(data.get("amount", "")).quantize(Decimal("0.01"))
+        expected_amount = Decimal(str(order.total_amount)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid payment amount")
+    if received != expected_amount:
+        raise HTTPException(status_code=400, detail="Payment amount does not match the order")
+    pay_status = data.get("status", "").strip().lower()
+    if pay_status in {"paid", "awaiting delivery", "delivered"}:
+        order.payment_status = "paid"
+        order.status = "confirmed" if order.status == "pending" else order.status
+        db.commit()
+        try:
+            from modules.customers.paid_order import link_paid_order_customer
+            link_paid_order_customer(db, order)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Paynow confirmed order %s but customer linking failed", order_number)
+    elif pay_status in {"failed", "cancelled", "canceled"} and order.payment_status != "paid":
+        order.payment_status = "failed" if pay_status == "failed" else "cancelled"
+        db.commit()
+    return {"received": True}
+
+
+@order_router.get("/public/paynow/status/{order_number}")
+async def storefront_paynow_status(order_number: str, db: Session = Depends(get_db)):
+    """Check an order's server-side Paynow status after the shopper returns."""
+    import json
+    order = db.query(CustomerOrder).filter(CustomerOrder.order_number == order_number).first()
+    if not order or order.payment_method != "paynow":
+        raise HTTPException(status_code=404, detail="Paynow order not found")
+    if order.payment_status != "paid":
+        try:
+            tracking = json.loads(order.tracking_info or "{}")
+            poll_url = tracking.get("paynow_poll_url")
+            if poll_url:
+                store = db.query(Store).filter(Store.id == order.store_id).first()
+                paynow, _ = _store_paynow(store, order_number)
+                result = await __import__("asyncio").to_thread(paynow.check_transaction_status, poll_url)
+                if getattr(result, "paid", False):
+                    order.payment_status = "paid"
+                    order.status = "confirmed" if order.status == "pending" else order.status
+                    db.commit()
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Paynow status check failed for order %s", order_number)
+    return {"order_number": order.order_number, "payment_status": order.payment_status or "pending"}
