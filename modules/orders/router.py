@@ -770,6 +770,11 @@ async def create_public_order(
 
         product_names = ", ".join(f"{product.title} x{quantity}" for product, quantity in verified_items)
         items_total = sum(float(product.price or 0) * quantity for product, quantity in verified_items)
+        if order_data.delivery_method == "delivery" and items_total <= 10:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Delivery is available for orders over $10. Add more products or choose store pickup.",
+            )
         if order_data.delivery_method == "delivery":
             fee_text = re.sub(r"[^0-9.]", "", store.delivery_fee or "0")
             delivery_fee = float(fee_text or 0)
