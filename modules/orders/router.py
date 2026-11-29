@@ -87,7 +87,11 @@ def _remove_storefront_segment_membership(db: Session, store_id: uuid.UUID, cust
 async def _authorize_order_request(request: Request, db: Session = Depends(get_db),
                                    current_user=Depends(get_current_user_optional)):
     # The customer checkout form must be able to create an unpaid order.
-    if request.method == 'POST' and request.url.path.rstrip('/').endswith(('/orders/public', '/orders/public-activity')):
+    if request.method == 'POST' and request.url.path.rstrip('/').endswith((
+        '/orders/public',
+        '/orders/public/paynow',
+        '/orders/public-activity',
+    )):
         return
     if not current_user:
         raise HTTPException(status_code=401, detail='Not authenticated')
