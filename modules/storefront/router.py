@@ -141,7 +141,20 @@ def _base_store_slug(store: Store) -> str:
 
 
 def _store_slug_map(db: Session) -> Dict[uuid.UUID, str]:
-    stores = db.query(Store).filter(Store.is_setup_completed.is_(True)).all()
+    # Only stores that can appear in the public directory need globally unique
+    # storefront slugs. Empty or unpublished stores should not force a visible
+    # store to carry an ID suffix in its public URL.
+    store_ids = (
+        db.query(Store.id)
+        .join(Product, Product.store_id == Store.id)
+        .filter(
+            Store.is_setup_completed.is_(True),
+            Product.status == ACTIVE_PRODUCT_STATUS,
+        )
+        .distinct()
+        .all()
+    )
+    stores = db.query(Store).filter(Store.id.in_([row[0] for row in store_ids])).all()
     counts: Dict[str, int] = {}
     for store in stores:
         base = _base_store_slug(store)
