@@ -92,10 +92,12 @@ async def _authorize_order_request(request: Request, db: Session = Depends(get_d
         '/orders/public',
         '/orders/public/paynow',
         '/orders/public/paynow/callback',
+        '/orders/public/contipay',
+        '/orders/public/contipay/callback',
         '/orders/public-activity',
     )):
         return
-    if request.method == 'GET' and '/orders/public/paynow/status/' in path:
+    if request.method == 'GET' and any(f'/orders/public/{provider}/status/' in path for provider in ('paynow', 'contipay')):
         return
     if not current_user:
         raise HTTPException(status_code=401, detail='Not authenticated')
@@ -985,3 +987,153 @@ async def storefront_paynow_status(order_number: str, db: Session = Depends(get_
         except Exception:
             logger.exception("Paynow status check failed for order %s", order_number)
     return {"order_number": order.order_number, "payment_status": order.payment_status or "pending"}
+
+
+def _contipay_merchant_id(store: Store) -> int:
+    from modules.orders.contipay import store_contipay_config
+
+    merchant_id, selected = store_contipay_config(store)
+    methods = store.payment_methods if isinstance(store.payment_methods, dict) else {}
+    config = methods.get("ContiPay") or methods.get("contipay") or {}
+    if not isinstance(config, dict) or not config.get("enabled") or not merchant_id or not selected:
+        raise HTTPException(status_code=400, detail="This store's ContiPay sub-merchant setup is incomplete")
+    return merchant_id
+
+
+async def _refresh_contipay_order(order: CustomerOrder, store: Store, db: Session) -> str:
+    import json
+    from decimal import Decimal, InvalidOperation
+    from modules.orders.contipay import contipay_payment_state, contipay_request
+
+    tracking = json.loads(order.tracking_info or "{}")
+    merchant_id = int(tracking.get("contipay_merchant_id") or _contipay_merchant_id(store))
+    provider_reference = tracking.get("contipay_reference") or order.order_number
+    result = await contipay_request(
+        "GET",
+        "/acquire/payment",
+        params={"reference": provider_reference, "merchantId": merchant_id},
+    )
+    for item in (result, result.get("data") if isinstance(result.get("data"), dict) else {}):
+        returned_merchant = item.get("merchantId") or item.get("merchant_id")
+        if returned_merchant is not None and str(returned_merchant) != str(merchant_id):
+            raise HTTPException(status_code=502, detail="ContiPay returned a payment for another merchant")
+        returned_amount = item.get("amount")
+        if returned_amount is not None:
+            try:
+                if Decimal(str(returned_amount)).quantize(Decimal("0.01")) != Decimal(str(order.total_amount)).quantize(Decimal("0.01")):
+                    raise HTTPException(status_code=502, detail="ContiPay returned a payment amount that does not match this order")
+            except InvalidOperation as exc:
+                raise HTTPException(status_code=502, detail="ContiPay returned an invalid payment amount") from exc
+    payment_state = contipay_payment_state(result)
+    if payment_state == "paid" and order.payment_status != "paid":
+        order.payment_status = "paid"
+        order.status = "confirmed" if order.status == "pending" else order.status
+        db.commit()
+        try:
+            from modules.customers.paid_order import link_paid_order_customer
+            link_paid_order_customer(db, order)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("ContiPay confirmed order %s but customer linking failed", order.order_number)
+    elif payment_state == "failed" and order.payment_status != "paid":
+        order.payment_status = "failed"
+        db.commit()
+    return order.payment_status or payment_state
+
+
+@order_router.post("/public/contipay")
+async def create_public_contipay_order(order_data: PublicOrderCreate, db: Session = Depends(get_db)):
+    """Create an order and redirect the shopper to ContiPay's hosted payment page."""
+    import json
+    import re
+    from decimal import Decimal
+    from modules.orders.contipay import contipay_client_configured, contipay_redirect_url, contipay_request
+    from modules.storefront.router import storefront_slug_for
+
+    store = db.query(Store).filter(Store.id == order_data.store_id).first()
+    if not store:
+        raise HTTPException(status_code=404, detail="Store not found")
+    merchant_id = _contipay_merchant_id(store)
+    if not contipay_client_configured():
+        raise HTTPException(status_code=503, detail="ContiPay live payments are not configured")
+    order = await create_public_order(order_data, db)
+    name_parts = (order_data.customer_name or "Shopper").strip().split(None, 1)
+    phone_digits = re.sub(r"\D", "", order_data.phone or "")
+    customer = {
+        "firstName": name_parts[0][:100] if name_parts else "Shopper",
+        "surname": (name_parts[1] if len(name_parts) > 1 else "Shopper")[:100],
+        "cell": int(phone_digits) if phone_digits else 0,
+    }
+    if order_data.email and order_data.email.strip():
+        customer["email"] = order_data.email.strip()
+    store_slug = storefront_slug_for(store, db)
+    checkout_url = f"https://storefront.shopivell.com/store/{store_slug}/checkout"
+    request_body = {
+        "reference": order.order_number,
+        "description": f"Shopivell order {order.order_number}",
+        "currencyCode": (store.currency or "USD").upper(),
+        "merchantId": merchant_id,
+        "amount": float(Decimal(str(order.total_amount)).quantize(Decimal("0.01"))),
+        "webhookUrl": "https://api.shopivell.com/v1/api/orders/public/contipay/callback",
+        "successUrl": f"{checkout_url}?contipay_order={order.order_number}",
+        "cancelUrl": f"{checkout_url}?contipay_cancelled={order.order_number}",
+        "customer": customer,
+    }
+    try:
+        result = await contipay_request("PUT", "/acquire/payment", payload=request_body)
+    except HTTPException:
+        order.payment_method = "contipay"
+        order.payment_status = "failed"
+        db.commit()
+        raise
+    redirect_url = contipay_redirect_url(result)
+    if not redirect_url:
+        logger.warning("ContiPay returned no hosted checkout URL for order %s", order.order_number)
+        order.payment_status = "failed"
+        db.commit()
+        raise HTTPException(status_code=502, detail="ContiPay did not return a checkout link. Please try again.")
+    order.payment_method = "contipay"
+    order.payment_status = "pending"
+    order.tracking_info = json.dumps({
+        "contipay_reference": order.order_number,
+        "contipay_merchant_id": merchant_id,
+        "contipay_redirect_url": redirect_url,
+    })
+    db.commit()
+    return {"order_number": order.order_number, "redirect_url": redirect_url, "payment_status": "pending"}
+
+
+@order_router.get("/public/contipay/status/{order_number}")
+async def storefront_contipay_status(order_number: str, db: Session = Depends(get_db)):
+    order = db.query(CustomerOrder).filter(CustomerOrder.order_number == order_number).first()
+    if not order or order.payment_method != "contipay":
+        raise HTTPException(status_code=404, detail="ContiPay order not found")
+    if order.payment_status != "paid":
+        store = db.query(Store).filter(Store.id == order.store_id).first()
+        if not store:
+            raise HTTPException(status_code=404, detail="Store not found")
+        await _refresh_contipay_order(order, store, db)
+    return {"order_number": order.order_number, "payment_status": order.payment_status or "pending"}
+
+
+@order_router.post("/public/contipay/callback")
+async def storefront_contipay_callback(request: Request, db: Session = Depends(get_db)):
+    """Treat callbacks only as a signal; confirm state with the authenticated status API."""
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid ContiPay callback") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid ContiPay callback")
+    reference = str(payload.get("reference") or "").strip()
+    if not reference:
+        raise HTTPException(status_code=400, detail="ContiPay callback is missing its reference")
+    order = db.query(CustomerOrder).filter(CustomerOrder.order_number == reference).first()
+    if not order or order.payment_method != "contipay":
+        raise HTTPException(status_code=404, detail="ContiPay order not found")
+    store = db.query(Store).filter(Store.id == order.store_id).first()
+    if not store:
+        raise HTTPException(status_code=404, detail="Store not found")
+    await _refresh_contipay_order(order, store, db)
+    return {"received": True}
