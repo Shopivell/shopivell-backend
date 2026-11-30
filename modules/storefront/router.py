@@ -9,6 +9,8 @@ is Active.
 from typing import Any, Dict, List, Optional
 import uuid
 import logging
+import re
+import unicodedata
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel, EmailStr, Field
@@ -43,7 +45,7 @@ def _email_storefront_chat(recipient: str, store_name: str, sender_email: Option
         logger.warning("Storefront chat email notification to %s was not delivered", recipient)
 
 
-def _store_payload(store: Store, product_count: Optional[int] = None) -> Dict[str, Any]:
+def _store_payload(store: Store, product_count: Optional[int] = None, slug: Optional[str] = None) -> Dict[str, Any]:
     enabled_features = store.enabled_features or {}
     saved_design = enabled_features.get("design_config") or {}
     saved_appearance = saved_design.get("appearance") or {}
@@ -84,6 +86,7 @@ def _store_payload(store: Store, product_count: Optional[int] = None) -> Dict[st
     )
     return {
         "id": str(store.id),
+        "slug": slug or _base_store_slug(store),
         "name": store.store_name,
         "description": store.store_description or store.brand_description,
         "logo_url": store.logo_url,
@@ -128,8 +131,44 @@ def _product_payload(product: Product, currency: str) -> Dict[str, Any]:
     }
 
 
-def _get_store_or_404(db: Session, store_id: uuid.UUID) -> Store:
-    store = db.query(Store).filter(Store.id == store_id).first()
+def _base_store_slug(store: Store) -> str:
+    source = store.store_link or store.store_name or "store"
+    if "://" in source or "/" in source:
+        source = store.store_name or "store"
+    normalized = unicodedata.normalize("NFKD", source).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", normalized).strip("-").lower()[:60].rstrip("-")
+    return slug or "store"
+
+
+def _store_slug_map(db: Session) -> Dict[uuid.UUID, str]:
+    stores = db.query(Store).filter(Store.is_setup_completed.is_(True)).all()
+    counts: Dict[str, int] = {}
+    for store in stores:
+        base = _base_store_slug(store)
+        counts[base] = counts.get(base, 0) + 1
+    return {
+        store.id: (base if counts[base] == 1 else f"{base}-{str(store.id).replace('-', '')[:8]}")
+        for store in stores
+        for base in [_base_store_slug(store)]
+    }
+
+
+def storefront_slug_for(store: Store, db: Optional[Session] = None) -> str:
+    if db is None:
+        return _base_store_slug(store)
+    return _store_slug_map(db).get(store.id, _base_store_slug(store))
+
+
+def _get_store_or_404(db: Session, store_ref: str) -> Store:
+    try:
+        store_id = uuid.UUID(store_ref)
+    except (ValueError, TypeError, AttributeError):
+        store_id = None
+    store = db.query(Store).filter(Store.id == store_id).first() if store_id else None
+    if not store:
+        slug_map = _store_slug_map(db)
+        matched_id = next((store_id for store_id, slug in slug_map.items() if slug == store_ref.lower()), None)
+        store = db.query(Store).filter(Store.id == matched_id).first() if matched_id else None
     if not store:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Store not found")
     return store
@@ -180,9 +219,13 @@ async def list_stores(
         .limit(limit)
         .all()
     )
+    slugs = _store_slug_map(db)
 
     return {
-        "stores": [_store_payload(store, count) for store, count in rows],
+        "stores": [
+            {**_store_payload(store, count), "slug": slugs.get(store.id, _base_store_slug(store))}
+            for store, count in rows
+        ],
         "total": total,
         "skip": skip,
         "limit": limit,
@@ -190,15 +233,15 @@ async def list_stores(
 
 
 @storefront_router.get("/stores/{store_id}")
-async def get_store(store_id: uuid.UUID, db: Session = Depends(get_db)):
+async def get_store(store_id: str, db: Session = Depends(get_db)):
     """Public store profile: branding and contact details."""
     store = _get_store_or_404(db, store_id)
-    return _store_payload(store, _active_product_count(db, store.id))
+    return _store_payload(store, _active_product_count(db, store.id), storefront_slug_for(store, db))
 
 
 @storefront_router.post("/stores/{store_id}/chat")
 async def chat_with_store_assistant(
-    store_id: uuid.UUID,
+    store_id: str,
     body: StorefrontChatRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
@@ -236,7 +279,7 @@ async def chat_with_store_assistant(
 
 @storefront_router.get("/stores/{store_id}/products")
 async def list_store_products(
-    store_id: uuid.UUID,
+    store_id: str,
     search: Optional[str] = None,
     category: Optional[str] = None,
     skip: int = Query(0, ge=0),
@@ -280,7 +323,7 @@ async def list_store_products(
     ]
 
     return {
-        "store": _store_payload(store, total),
+        "store": _store_payload(store, total, storefront_slug_for(store, db)),
         "products": [_product_payload(product, currency) for product in products],
         "categories": categories,
         "total": total,
@@ -291,7 +334,7 @@ async def list_store_products(
 
 @storefront_router.get("/stores/{store_id}/products/{product_id}")
 async def get_store_product(
-    store_id: uuid.UUID,
+    store_id: str,
     product_id: uuid.UUID,
     db: Session = Depends(get_db),
 ):
@@ -310,6 +353,6 @@ async def get_store_product(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
 
     return {
-        "store": _store_payload(store, _active_product_count(db, store.id)),
+        "store": _store_payload(store, _active_product_count(db, store.id), storefront_slug_for(store, db)),
         "product": _product_payload(product, store.currency or "USD"),
     }

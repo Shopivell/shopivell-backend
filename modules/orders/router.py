@@ -861,7 +861,7 @@ async def create_public_order(
         )
 
 
-def _store_paynow(store: Store, order_number: str):
+def _store_paynow(store: Store, order_number: str, db: Session):
     """Build the Paynow client from this store's saved credentials, never global keys."""
     methods = store.payment_methods if isinstance(store.payment_methods, dict) else {}
     config = methods.get("Paynow") or methods.get("paynow") or {}
@@ -873,10 +873,12 @@ def _store_paynow(store: Store, order_number: str):
         raise HTTPException(status_code=400, detail="This store has not completed its Paynow setup or enabled a payment method")
     try:
         from paynow import Paynow
+        from modules.storefront.router import storefront_slug_for
+        store_slug = storefront_slug_for(store, db)
         return Paynow(
             integration_id,
             integration_key,
-            f"https://storefront.shopivell.com/store/{store.id}/checkout?paynow_order={order_number}",
+            f"https://storefront.shopivell.com/store/{store_slug}/checkout?paynow_order={order_number}",
             "https://api.shopivell.com/v1/api/orders/public/paynow/callback",
         ), integration_key
     except ImportError as exc:
@@ -889,7 +891,7 @@ async def create_public_paynow_order(order_data: PublicOrderCreate, db: Session 
     """Create the verified public order, then start a hosted Paynow checkout."""
     order = await create_public_order(order_data, db)
     store = db.query(Store).filter(Store.id == order.store_id).first()
-    paynow, _ = _store_paynow(store, order.order_number)
+    paynow, _ = _store_paynow(store, order.order_number, db)
     payment = paynow.create_payment(f"Shopivell order {order.order_number}", order_data.email or f"{order_data.phone}@storefront.shopivell.com")
     payment.add(f"Order {order.order_number}", float(order.total_amount))
     try:
@@ -929,7 +931,7 @@ async def storefront_paynow_callback(request: Request, db: Session = Depends(get
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     store = db.query(Store).filter(Store.id == order.store_id).first()
-    _, integration_key = _store_paynow(store, order_number)
+    _, integration_key = _store_paynow(store, order_number, db)
     expected_hash = hashlib.sha512(("".join(value for key, value in fields if key.lower() != "hash") + integration_key).encode()).hexdigest().upper()
     if not hmac.compare_digest(expected_hash, data.get("hash", "").upper()):
         raise HTTPException(status_code=403, detail="Invalid Paynow signature")
@@ -972,7 +974,7 @@ async def storefront_paynow_status(order_number: str, db: Session = Depends(get_
             poll_url = tracking.get("paynow_poll_url")
             if poll_url:
                 store = db.query(Store).filter(Store.id == order.store_id).first()
-                paynow, _ = _store_paynow(store, order_number)
+                paynow, _ = _store_paynow(store, order_number, db)
                 result = await __import__("asyncio").to_thread(paynow.check_transaction_status, poll_url)
                 if getattr(result, "paid", False):
                     order.payment_status = "paid"

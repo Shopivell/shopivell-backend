@@ -116,6 +116,8 @@ class MultiTenantSalesBot:
             store = self.db.query(Store).filter(Store.id == self.store_id).first()
             if store:
                 storefront_url = os.getenv('STOREFRONT_URL', 'https://shopivell.com')
+                from modules.storefront.router import storefront_slug_for
+                storefront_slug = storefront_slug_for(store, self.db)
                 return {
                     "name": getattr(store, 'name', 'Store'),
                     "business_type": getattr(store, 'business_type', 'general'),
@@ -125,7 +127,7 @@ class MultiTenantSalesBot:
                     "address": getattr(store, 'address', ''),
                     "voice": getattr(store, 'store_voice', 'professional'),
                     "tone": getattr(store, 'store_tone', 'friendly'),
-                    "order_form_url": f"{storefront_url.rstrip('/')}/store/{store.id}"
+                    "order_form_url": f"{storefront_url.rstrip('/')}/store/{storefront_slug}"
                 }
         except Exception as e:
             logger.warning(f"Could not get store info: {e}")

@@ -10258,9 +10258,10 @@ async def sync_customers_to_audience(
 # step since it needs catalog_management on the connected Meta login (not
 # every store's connection will have that scope granted).
 
-def _product_storefront_url(store, product_id) -> str:
+def _product_storefront_url(store, product_id, db=None) -> str:
     storefront_url = os.getenv("STOREFRONT_URL", "https://shopivell.com")
-    return f"{storefront_url}/store/{store.id}/product/{product_id}"
+    from modules.storefront.router import storefront_slug_for
+    return f"{storefront_url}/store/{storefront_slug_for(store, db)}/product/{product_id}"
 
 
 @router.get("/stores/{store_id}/catalog/status")
@@ -10346,7 +10347,7 @@ async def sync_product_catalog(
                 "retailerId": str(p.id),
                 "name": p.title[:200],
                 "description": (p.description or p.title)[:9999],
-                "url": _product_storefront_url(store, p.id),
+                "url": _product_storefront_url(store, p.id, db),
                 "imageUrl": p.image_url or "",
                 "price": float(p.price or 0),
                 "currency": currency,
