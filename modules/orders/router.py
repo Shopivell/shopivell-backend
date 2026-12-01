@@ -205,6 +205,10 @@ class PublicOrderCreate(BaseModel):
     discount_code: Optional[str] = None
     discount_amount: float = 0
     special_request: Optional[str] = None
+    payment_provider: Optional[str] = Field(default=None, max_length=40)
+    payment_account_number: Optional[str] = Field(default=None, max_length=40)
+    payment_card_expiry: Optional[str] = Field(default=None, max_length=10)
+    payment_card_cvv: Optional[str] = Field(default=None, max_length=4)
 
 class PublicCustomerActivity(BaseModel):
     store_id: uuid.UUID
@@ -1044,19 +1048,45 @@ async def _refresh_contipay_order(order: CustomerOrder, store: Store, db: Sessio
 
 @order_router.post("/public/contipay")
 async def create_public_contipay_order(order_data: PublicOrderCreate, db: Session = Depends(get_db)):
-    """Create an order and redirect the shopper to ContiPay's hosted payment page."""
+    """Create an order and initiate ContiPay direct payment without leaving Shopivell."""
     import json
     import re
     from decimal import Decimal
-    from modules.orders.contipay import contipay_client_configured, contipay_redirect_url, contipay_request
-    from modules.storefront.router import storefront_slug_for
+    from modules.orders.contipay import (
+        contipay_client_configured,
+        contipay_payment_state,
+        contipay_provider_code,
+        contipay_request,
+        contipay_response_message,
+        store_contipay_config,
+    )
 
     store = db.query(Store).filter(Store.id == order_data.store_id).first()
     if not store:
         raise HTTPException(status_code=404, detail="Store not found")
     merchant_id = _contipay_merchant_id(store)
     if not contipay_client_configured():
-        raise HTTPException(status_code=503, detail="ContiPay live payments are not configured")
+        raise HTTPException(status_code=503, detail="ContiPay payments are not configured")
+    selected_methods = store_contipay_config(store)[1]
+    selected_method = next((method for method in selected_methods if method.lower() == (order_data.payment_provider or "").lower()), None)
+    provider_code = contipay_provider_code(selected_method or "")
+    if not selected_method or not provider_code:
+        raise HTTPException(status_code=400, detail="Choose a ContiPay payment method enabled for this store")
+    card_method = selected_method.lower() in {"visa", "mastercard", "zimswitch"}
+    account_number = re.sub(r"\s+", "", order_data.payment_account_number or "")
+    if not account_number:
+        raise HTTPException(status_code=400, detail="Enter the phone or card number for the selected payment method")
+    if card_method:
+        if not order_data.payment_card_expiry or not order_data.payment_card_cvv:
+            raise HTTPException(status_code=400, detail="Enter the card expiry and security code")
+        if not re.fullmatch(r"[0-9]{12,19}", re.sub(r"\D", "", account_number)):
+            raise HTTPException(status_code=400, detail="Enter a valid card number")
+        if not re.fullmatch(r"[0-9]{2}/[0-9]{2,4}", order_data.payment_card_expiry.strip()):
+            raise HTTPException(status_code=400, detail="Enter the card expiry as MM/YY")
+        if not re.fullmatch(r"[0-9]{3,4}", order_data.payment_card_cvv.strip()):
+            raise HTTPException(status_code=400, detail="Enter a valid card security code")
+    elif not re.fullmatch(r"[0-9+() -]{7,24}", account_number):
+        raise HTTPException(status_code=400, detail="Enter a valid phone number for the selected payment method")
     order = await create_public_order(order_data, db)
     name_parts = (order_data.customer_name or "Shopper").strip().split(None, 1)
     phone_digits = re.sub(r"\D", "", order_data.phone or "")
@@ -1067,41 +1097,60 @@ async def create_public_contipay_order(order_data: PublicOrderCreate, db: Sessio
     }
     if order_data.email and order_data.email.strip():
         customer["email"] = order_data.email.strip()
-    store_slug = storefront_slug_for(store, db)
-    checkout_url = f"https://storefront.shopivell.com/store/{store_slug}/checkout"
     request_body = {
         "reference": order.order_number,
         "description": f"Shopivell order {order.order_number}",
         "currencyCode": (store.currency or "USD").upper(),
         "merchantId": merchant_id,
         "amount": float(Decimal(str(order.total_amount)).quantize(Decimal("0.01"))),
+        "countryCode": (store.country_code or "ZW").upper(),
         "webhookUrl": "https://api.shopivell.com/v1/api/orders/public/contipay/callback",
-        "successUrl": f"{checkout_url}?contipay_order={order.order_number}",
-        "cancelUrl": f"{checkout_url}?contipay_cancelled={order.order_number}",
         "customer": customer,
+        "transaction": {
+            "providerCode": provider_code,
+            "accountDetails": {
+                "accountNumber": re.sub(r"\D", "", account_number),
+                "accountName": (order_data.customer_name or "Shopper")[:100],
+            },
+        },
     }
+    if card_method:
+        request_body["transaction"]["accountDetails"]["accountExtra"] = {
+            "expiry": order_data.payment_card_expiry.strip(),
+            "cvv": order_data.payment_card_cvv.strip(),
+        }
     try:
-        result = await contipay_request("PUT", "/acquire/payment", payload=request_body)
+        result = await contipay_request("POST", "/acquire/payment", payload=request_body)
     except HTTPException:
         order.payment_method = "contipay"
         order.payment_status = "failed"
         db.commit()
         raise
-    redirect_url = contipay_redirect_url(result)
-    if not redirect_url:
-        logger.warning("ContiPay returned no hosted checkout URL for order %s", order.order_number)
-        order.payment_status = "failed"
-        db.commit()
-        raise HTTPException(status_code=502, detail="ContiPay did not return a checkout link. Please try again.")
     order.payment_method = "contipay"
-    order.payment_status = "pending"
+    order.payment_status = contipay_payment_state(result)
+    if order.payment_status not in {"paid", "failed"}:
+        order.payment_status = "pending"
+    if order.payment_status == "paid" and order.status == "pending":
+        order.status = "confirmed"
     order.tracking_info = json.dumps({
         "contipay_reference": order.order_number,
         "contipay_merchant_id": merchant_id,
-        "contipay_redirect_url": redirect_url,
+        "contipay_provider_code": provider_code,
     })
     db.commit()
-    return {"order_number": order.order_number, "redirect_url": redirect_url, "payment_status": "pending"}
+    if order.payment_status == "paid":
+        try:
+            from modules.customers.paid_order import link_paid_order_customer
+            link_paid_order_customer(db, order)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("ContiPay confirmed order %s but customer linking failed", order.order_number)
+    return {
+        "order_number": order.order_number,
+        "payment_status": order.payment_status,
+        "payment_message": contipay_response_message(result) or "Follow the payment prompt from your selected provider. You can stay on this page while we confirm payment.",
+    }
 
 
 @order_router.get("/public/contipay/status/{order_number}")

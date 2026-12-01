@@ -11,6 +11,16 @@ SUPPORTED_CONTIPAY_METHODS = {
     "EcoCash", "OneMoney", "InnBucks", "Visa", "Mastercard", "ZIMSWITCH", "O'Mari",
 }
 
+CONTIPAY_PROVIDER_CODES = {
+    "ecocash": "EC",
+    "onemoney": "OM",
+    "innbucks": "IB",
+    "visa": "VA",
+    "mastercard": "MA",
+    "zimswitch": "ZS",
+    "omari": "OC",
+}
+
 
 def contipay_client_configured() -> bool:
     base_url = os.getenv("CONTIPAY_BASE_URL", "").strip()
@@ -55,7 +65,7 @@ def store_contipay_enabled(store: Any) -> bool:
 def _base_url() -> str:
     value = os.getenv("CONTIPAY_BASE_URL", "").strip().rstrip("/")
     if not value.startswith("https://"):
-        raise HTTPException(status_code=503, detail="ContiPay live payments are not configured")
+        raise HTTPException(status_code=503, detail="ContiPay payments are not configured")
     return value
 
 
@@ -117,6 +127,19 @@ def contipay_redirect_url(result: Dict[str, Any]) -> Optional[str]:
             value = item.get(key)
             if isinstance(value, str) and value.startswith("https://"):
                 return value
+    return None
+
+
+def contipay_provider_code(method: str) -> Optional[str]:
+    return CONTIPAY_PROVIDER_CODES.get(method.lower().replace("'", "").strip())
+
+
+def contipay_response_message(result: Dict[str, Any]) -> Optional[str]:
+    for item in _walk_dicts(result):
+        for key in ("paymentInstructions", "instructions", "instruction", "customerMessage", "message", "description"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:1000]
     return None
 
 
