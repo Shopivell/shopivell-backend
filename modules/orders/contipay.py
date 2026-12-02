@@ -21,6 +21,16 @@ CONTIPAY_PROVIDER_CODES = {
     "omari": "OC",
 }
 
+CONTIPAY_PROVIDER_NAMES = {
+    "ecocash": "EcoCash",
+    "onemoney": "OneMoney",
+    "innbucks": "InnBucks",
+    "visa": "VISA",
+    "mastercard": "MasterCard",
+    "zimswitch": "ZimSwitch",
+    "omari": "Omari",
+}
+
 
 def contipay_client_configured() -> bool:
     base_url = os.getenv("CONTIPAY_BASE_URL", "").strip()
@@ -132,6 +142,10 @@ def contipay_redirect_url(result: Dict[str, Any]) -> Optional[str]:
 
 def contipay_provider_code(method: str) -> Optional[str]:
     return CONTIPAY_PROVIDER_CODES.get(method.lower().replace("'", "").strip())
+
+
+def contipay_provider_name(method: str) -> Optional[str]:
+    return CONTIPAY_PROVIDER_NAMES.get(method.lower().replace("'", "").strip())
 
 
 def contipay_response_message(result: Dict[str, Any]) -> Optional[str]:

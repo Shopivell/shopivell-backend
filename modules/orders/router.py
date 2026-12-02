@@ -206,6 +206,7 @@ class PublicOrderCreate(BaseModel):
     discount_amount: float = 0
     special_request: Optional[str] = None
     payment_provider: Optional[str] = Field(default=None, max_length=40)
+    payment_national_id: Optional[str] = Field(default=None, max_length=40)
     payment_account_number: Optional[str] = Field(default=None, max_length=40)
     payment_card_expiry: Optional[str] = Field(default=None, max_length=10)
     payment_card_cvv: Optional[str] = Field(default=None, max_length=4)
@@ -1017,6 +1018,10 @@ async def _refresh_contipay_order(order: CustomerOrder, store: Store, db: Sessio
         "/acquire/payment",
         params={"reference": provider_reference, "merchantId": merchant_id},
     )
+    response_message = str(result.get("message") or "").lower()
+    if "not found" in response_message or "was not found" in response_message:
+        logger.info("ContiPay has not made order %s available to status lookup yet", order.order_number)
+        return order.payment_status or "pending"
     for item in (result, result.get("data") if isinstance(result.get("data"), dict) else {}):
         returned_merchant = item.get("merchantId") or item.get("merchant_id")
         if returned_merchant is not None and str(returned_merchant) != str(merchant_id):
@@ -1056,10 +1061,12 @@ async def create_public_contipay_order(order_data: PublicOrderCreate, db: Sessio
         contipay_client_configured,
         contipay_payment_state,
         contipay_provider_code,
+        contipay_provider_name,
         contipay_request,
         contipay_response_message,
         store_contipay_config,
     )
+    from modules.storefront.router import storefront_slug_for
 
     store = db.query(Store).filter(Store.id == order_data.store_id).first()
     if not store:
@@ -1070,8 +1077,12 @@ async def create_public_contipay_order(order_data: PublicOrderCreate, db: Sessio
     selected_methods = store_contipay_config(store)[1]
     selected_method = next((method for method in selected_methods if method.lower() == (order_data.payment_provider or "").lower()), None)
     provider_code = contipay_provider_code(selected_method or "")
-    if not selected_method or not provider_code:
+    provider_name = contipay_provider_name(selected_method or "")
+    if not selected_method or not provider_code or not provider_name:
         raise HTTPException(status_code=400, detail="Choose a ContiPay payment method enabled for this store")
+    national_id = (order_data.payment_national_id or "").strip()
+    if not national_id:
+        raise HTTPException(status_code=400, detail="Enter the payer's national ID")
     card_method = selected_method.lower() in {"visa", "mastercard", "zimswitch"}
     account_number = re.sub(r"\s+", "", order_data.payment_account_number or "")
     if not account_number:
@@ -1089,35 +1100,43 @@ async def create_public_contipay_order(order_data: PublicOrderCreate, db: Sessio
         raise HTTPException(status_code=400, detail="Enter a valid phone number for the selected payment method")
     order = await create_public_order(order_data, db)
     name_parts = (order_data.customer_name or "Shopper").strip().split(None, 1)
-    phone_digits = re.sub(r"\D", "", order_data.phone or "")
     customer = {
         "firstName": name_parts[0][:100] if name_parts else "Shopper",
         "surname": (name_parts[1] if len(name_parts) > 1 else "Shopper")[:100],
-        "cell": int(phone_digits) if phone_digits else 0,
+        "middleName": "",
+        "cell": order_data.phone.strip(),
+        "nationalId": national_id,
+        "countryCode": (store.country_code or "ZW").upper(),
     }
     if order_data.email and order_data.email.strip():
         customer["email"] = order_data.email.strip()
     request_body = {
-        "reference": order.order_number,
-        "description": f"Shopivell order {order.order_number}",
-        "currencyCode": (store.currency or "USD").upper(),
-        "merchantId": merchant_id,
-        "amount": float(Decimal(str(order.total_amount)).quantize(Decimal("0.01"))),
-        "countryCode": (store.country_code or "ZW").upper(),
-        "webhookUrl": "https://api.shopivell.com/v1/api/orders/public/contipay/callback",
         "customer": customer,
         "transaction": {
             "providerCode": provider_code,
-            "accountDetails": {
-                "accountNumber": re.sub(r"\D", "", account_number),
-                "accountName": (order_data.customer_name or "Shopper")[:100],
-            },
+            "providerName": provider_name,
+            "currencyCode": (store.currency or "USD").upper(),
+            "merchantId": merchant_id,
+            "reference": order.order_number,
+            "description": f"Shopivell order {order.order_number}",
+            "amount": float(Decimal(str(order.total_amount)).quantize(Decimal("0.01"))),
+            "webhookUrl": "https://api.shopivell.com/v1/api/orders/public/contipay/callback",
+            "successUrl": f"https://storefront.shopivell.com/store/{storefront_slug_for(store, db)}/checkout",
+            "cancelUrl": f"https://storefront.shopivell.com/store/{storefront_slug_for(store, db)}/checkout",
+        },
+        "accountDetails": {
+            "accountNumber": re.sub(r"\D", "", account_number),
+            "accountName": (order_data.customer_name or "Shopper")[:100],
         },
     }
     if card_method:
-        request_body["transaction"]["accountDetails"]["accountExtra"] = {
-            "expiry": order_data.payment_card_expiry.strip(),
-            "cvv": order_data.payment_card_cvv.strip(),
+        expiry = order_data.payment_card_expiry.strip()
+        month, year = expiry.split("/", 1)
+        if len(year) == 2:
+            year = f"20{year}"
+        request_body["accountDetails"]["accountExtra"] = {
+            "expiry": f"{month}/{year}",
+            "code": order_data.payment_card_cvv.strip(),
         }
     try:
         result = await contipay_request("POST", "/acquire/payment", payload=request_body)
