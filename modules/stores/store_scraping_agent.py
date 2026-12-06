@@ -1170,6 +1170,16 @@ Return ONLY valid JSON in this format:
             )
 
             products_response = response.choices[0].message.content.strip()
+            try:
+                from modules.openrouter.ai_usage_service import track_provider_usage
+                track_provider_usage(
+                    model="gpt-4o", usage=getattr(response, "usage", None),
+                    agent_name="store_scraper", prompt_text=products_prompt.format(url=url, domain=domain, content=content[:30000]),
+                    completion_text=products_response,
+                    request_metadata={"provider": "openai", "purpose": "product_extraction"},
+                )
+            except Exception as meter_exc:
+                logger.warning("[StoreScrapingAgent] usage tracking failed: %s", meter_exc)
             products_response = self._clean_json_response(products_response)
             data = json.loads(products_response)
 

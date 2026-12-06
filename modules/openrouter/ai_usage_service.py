@@ -2,6 +2,7 @@
 """Service for tracking AI token usage and enforcing limits."""
 
 import logging
+import math
 from datetime import datetime
 from typing import Optional, Dict, Any, Tuple
 from sqlalchemy.orm import Session
@@ -28,6 +29,99 @@ AI_TOKEN_LIMITS = {
 }
 
 
+def estimate_tokens(text: Any) -> int:
+    """Conservative token estimate for providers that omit a usage object.
+
+    Provider usage is always preferred.  The estimate is deliberately simple and
+    deterministic (roughly four UTF-8 characters per token) so a request can
+    still be accounted for when a proxy/gateway strips usage metadata.
+    """
+    if not text:
+        return 0
+    return max(1, math.ceil(len(str(text)) / 4))
+
+
+def normalize_usage(
+    usage: Any,
+    prompt_text: Any = None,
+    completion_text: Any = None,
+) -> Tuple[int, int, int, bool]:
+    """Return ``(prompt, completion, total, estimated)`` for any OpenAI-style usage.
+
+    OpenAI-compatible gateways vary between ``prompt_tokens`` and
+    ``input_tokens`` (and the same for output).  Missing or zero values are
+    filled from the text estimate, making all AI providers billable through the
+    same ledger without pretending the estimate is exact.
+    """
+    if not isinstance(usage, dict):
+        usage = {}
+    prompt = usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
+    completion = usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
+    total = usage.get("total_tokens", usage.get("total", 0)) or 0
+    try:
+        prompt = max(0, int(prompt))
+    except (TypeError, ValueError):
+        prompt = 0
+    try:
+        completion = max(0, int(completion))
+    except (TypeError, ValueError):
+        completion = 0
+    try:
+        total = max(0, int(total))
+    except (TypeError, ValueError):
+        total = 0
+
+    estimated = False
+    if prompt <= 0 and prompt_text:
+        prompt = estimate_tokens(prompt_text)
+        estimated = True
+    if completion <= 0 and completion_text:
+        completion = estimate_tokens(completion_text)
+        estimated = True
+    if total <= 0:
+        total = prompt + completion
+        estimated = True
+    return prompt, completion, total, estimated
+
+
+def track_provider_usage(
+    *,
+    model: str,
+    usage: Any,
+    agent_name: str,
+    store_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+    prompt_text: Any = None,
+    completion_text: Any = None,
+    endpoint: str = "chat/completions",
+    request_metadata: Optional[Dict[str, Any]] = None,
+    success: bool = True,
+    error_message: Optional[str] = None,
+) -> Tuple[int, int, int]:
+    """Normalize and record one provider response through the central ledger."""
+    prompt, completion, total, estimated = normalize_usage(
+        usage, prompt_text=prompt_text, completion_text=completion_text
+    )
+    metadata = dict(request_metadata or {})
+    metadata.setdefault("usage_source", "estimated" if estimated else "provider")
+    track_usage(
+        model=model,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+        agent_name=agent_name,
+        store_id=store_id,
+        user_id=user_id,
+        campaign_id=campaign_id,
+        endpoint=endpoint,
+        success=success,
+        error_message=error_message,
+        request_metadata=metadata,
+    )
+    return prompt, completion, total
+
+
 def track_usage(
     model: str,
     prompt_tokens: int,
@@ -40,6 +134,7 @@ def track_usage(
     success: bool = True,
     error_message: Optional[str] = None,
     request_metadata: Optional[Dict[str, Any]] = None,
+    endpoint: str = "chat/completions",
 ) -> None:
     """
     Record an AI usage log entry and update the monthly summary.
@@ -57,6 +152,7 @@ def track_usage(
                 campaign_id=campaign_id,
                 agent_name=agent_name,
                 model=model,
+                endpoint=endpoint,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,

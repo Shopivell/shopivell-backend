@@ -878,7 +878,7 @@ def _faq_llm_configured() -> bool:
         os.getenv("OPENAI_API_KEY", "").startswith("sk-")
 
 
-def _generate_faqs_text(prompt: str) -> str:
+def _generate_faqs_text(prompt: str, store_id: Optional[str] = None) -> str:
     """One FAQ-generation completion, returned as raw text.
 
     Provider order matches the rest of the app: OpenAI direct when an sk- key is
@@ -907,7 +907,14 @@ def _generate_faqs_text(prompt: str) -> str:
             )
             if resp.status_code >= 400:
                 raise RuntimeError(f"{resp.status_code} {resp.text[:160]}")
-            return resp.json()["choices"][0]["message"]["content"]
+            body = resp.json()
+            content = body["choices"][0]["message"]["content"]
+            from modules.openrouter.ai_usage_service import track_provider_usage
+            track_provider_usage(model=body.get("model") or os.getenv("FAQ_LLM_MODEL", "gpt-4o-mini"),
+                                 usage=body.get("usage"), agent_name="faq_generator", store_id=store_id,
+                                 prompt_text=prompt, completion_text=content,
+                                 request_metadata={"provider": "openai", "purpose": "faq_generation"})
+            return content
         except Exception as e:
             attempts.append(f"openai: {e}")
             logger.warning("[FAQ] OpenAI generation failed: %s", e)
@@ -926,7 +933,14 @@ def _generate_faqs_text(prompt: str) -> str:
             )
             if resp.status_code >= 400:
                 raise RuntimeError(f"{resp.status_code} {resp.text[:160]}")
-            return resp.json()["choices"][0]["message"]["content"]
+            body = resp.json()
+            content = body["choices"][0]["message"]["content"]
+            from modules.openrouter.ai_usage_service import track_provider_usage
+            track_provider_usage(model=body.get("model") or os.getenv("OPENROUTER_FAQ_MODEL", "openai/gpt-4o-mini"),
+                                 usage=body.get("usage"), agent_name="faq_generator", store_id=store_id,
+                                 prompt_text=prompt, completion_text=content,
+                                 request_metadata={"provider": "openrouter", "purpose": "faq_generation"})
+            return content
         except Exception as e:
             attempts.append(f"openrouter: {e}")
             logger.warning("[FAQ] OpenRouter generation failed: %s", e)
@@ -1075,7 +1089,7 @@ Each answer should be 1-3 sentences, helpful and professional.
 """
 
     try:
-        content = _generate_faqs_text(prompt)
+        content = _generate_faqs_text(prompt, store_id=str(store_id))
         faqs_data = _parse_faqs_json(content)
     except HTTPException:
         raise

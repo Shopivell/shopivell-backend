@@ -234,6 +234,10 @@ USE_OPENROUTER = os.getenv("USE_OPENROUTER", "true").lower() == "true"
 class CampaignService:
     def __init__(self, db: Session):
         self.db = db
+        # Per-request scope used by the central AI metering layer.  A service
+        # instance is created for one request, so this does not leak between stores.
+        self._active_store_id = None
+        self._active_campaign_id = None
         self.tavily = TavilyClient(api_key=tavily_api_key) if tavily_api_key else None
         self.openrouter = None
         self.openai = None
@@ -256,6 +260,29 @@ class CampaignService:
             self.gemini_generator = None
             self.ad_image_composer = None
         self.brand_dna_extractor = BrandDNAExtractor() if BRAND_DNA_AVAILABLE else None
+
+    def _track_ai_response(self, response, *, model: str, agent_name: str,
+                           prompt=None, completion=None, endpoint: str = "chat/completions",
+                           metadata: Optional[Dict[str, Any]] = None) -> None:
+        """Record an OpenAI-compatible response without affecting the request."""
+        try:
+            from modules.openrouter.ai_usage_service import track_provider_usage
+            usage = getattr(response, "usage", None)
+            if usage is not None and not isinstance(usage, dict):
+                usage = {
+                    "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                    "completion_tokens": getattr(usage, "completion_tokens", 0),
+                    "total_tokens": getattr(usage, "total_tokens", 0),
+                }
+            track_provider_usage(
+                model=model, usage=usage or {}, agent_name=agent_name,
+                store_id=str(self._active_store_id) if self._active_store_id else None,
+                campaign_id=str(self._active_campaign_id) if self._active_campaign_id else None,
+                prompt_text=prompt, completion_text=completion, endpoint=endpoint,
+                request_metadata=metadata or {},
+            )
+        except Exception as exc:
+            logger.warning("[CampaignService] AI usage tracking failed: %s", exc)
 
     def _init_ai_clients(self):
         """Initialize AI clients (OpenRouter preferred, OpenAI fallback)"""
@@ -290,6 +317,7 @@ class CampaignService:
             asset_ids: Optional list of user-provided asset IDs to use in ad generation
         """
         try:
+            self._active_store_id = store_id
             # Create campaign in ANALYZING status
             # Real starting values instead of the model's placeholder defaults ($100, no region):
             # the store's country and a small test daily budget.
@@ -309,6 +337,7 @@ class CampaignService:
             self.db.add(campaign)
             self.db.commit()
             self.db.refresh(campaign)
+            self._active_campaign_id = campaign.id
 
             # The SSE analysis route has already scraped and analyzed this URL.
             # Reuse those results instead of making a second set of Tavily and LLM
@@ -396,6 +425,7 @@ class CampaignService:
             return None, str(e)
 
     def create_campaign_from_store(self, store, campaign_name: Optional[str] = None, asset_ids: Optional[List[uuid.UUID]] = None) -> Tuple[Campaign, Optional[str]]:
+        self._active_store_id = getattr(store, "id", None)
         """
         Create a campaign directly from existing store data WITHOUT scraping.
 
@@ -465,6 +495,7 @@ class CampaignService:
             self.db.add(campaign)
             self.db.commit()
             self.db.refresh(campaign)
+            self._active_campaign_id = campaign.id
 
             # Store the store data
             campaign.scraped_data = store_data
@@ -619,6 +650,7 @@ class CampaignService:
     #     return self._mock_ad_content_from_store(store_context)
 
     def _generate_ad_content_from_store(self, store_context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        self._active_store_id = store_context.get("store_id") or self._active_store_id
         return self._generate_imported_campaign(campaign_prompt(store_context))
 
     def _mock_ad_content_from_store(self, store_context: Dict[str, Any]) -> Dict[str, Any]:
@@ -1280,15 +1312,25 @@ class CampaignService:
                     model=os.getenv("AD_REWRITE_MODEL", "gpt-4o-mini"),
                     messages=[{"role": "user", "content": rewrite_prompt}],
                     temperature=0.3, max_tokens=1200, response_format={"type": "json_object"})
-                fixed = json.loads(res.choices[0].message.content)
+                rewrite_text = res.choices[0].message.content or "{}"
+                self._track_ai_response(
+                    res, model=os.getenv("AD_REWRITE_MODEL", "gpt-4o-mini"),
+                    agent_name="campaign_copy_rewriter", prompt=rewrite_prompt,
+                    completion=rewrite_text, metadata={"provider": "openai", "purpose": "claim_grounding"},
+                )
+                fixed = json.loads(rewrite_text)
             except Exception as e:
                 logger.warning(f"[CampaignService] Ad copy rewrite (OpenAI) failed: {e}")
         if fixed is None and self.openrouter:
             try:
-                res = self.openrouter.chat_completion_sync(
-                    model=os.getenv("OPENROUTER_AD_REWRITE_MODEL", "openai/gpt-4o-mini"),
-                    messages=[{"role": "user", "content": rewrite_prompt}],
-                    temperature=0.3, max_tokens=1200, response_format={"type": "json_object"})
+                from modules.openrouter.context import set_ai_context
+                with set_ai_context(store_id=str(self._active_store_id) if self._active_store_id else None,
+                                    campaign_id=str(self._active_campaign_id) if self._active_campaign_id else None,
+                                    agent_name="campaign_copy_rewriter"):
+                    res = self.openrouter.chat_completion_sync(
+                        model=os.getenv("OPENROUTER_AD_REWRITE_MODEL", "openai/gpt-4o-mini"),
+                        messages=[{"role": "user", "content": rewrite_prompt}],
+                        temperature=0.3, max_tokens=1200, response_format={"type": "json_object"})
                 fixed = json.loads(res["choices"][0]["message"]["content"])
             except Exception as e:
                 logger.warning(f"[CampaignService] Ad copy rewrite (OpenRouter) failed: {e}")
@@ -1636,6 +1678,11 @@ class CampaignService:
                 response_format={"type": "json_object"},
             )
             review_text = response.choices[0].message.content or "{}"
+            self._track_ai_response(
+                response, model=os.getenv("AD_IMAGE_REVIEW_MODEL", "gpt-4o-mini"),
+                agent_name="campaign_image_reviewer", prompt=review_instructions,
+                completion=review_text, metadata={"provider": "openai", "purpose": "brand_review"},
+            )
             review = json.loads(review_text)
             if review.get("approved") is True:
                 logger.info("[CampaignService] Brand image review approved for %s on pass %s",
@@ -1837,7 +1884,11 @@ class CampaignService:
             logger.info("[CampaignService] Generating ad content with OpenRouter...")
 
             # Use synchronous version for compatibility
-            result = self.openrouter.chat_completion_sync(
+            from modules.openrouter.context import set_ai_context
+            with set_ai_context(store_id=str(self._active_store_id) if self._active_store_id else None,
+                                campaign_id=str(self._active_campaign_id) if self._active_campaign_id else None,
+                                agent_name="campaign_copy"):
+                result = self.openrouter.chat_completion_sync(
                 # Ad copy is what customers read, once per campaign: Claude Sonnet writes far more
                 # persuasive, specific copy than gpt-4o-mini (~$0.09 per campaign).
                 model=os.getenv("AD_CONTENT_MODEL", "anthropic/claude-sonnet-4.6"),
@@ -1848,7 +1899,7 @@ class CampaignService:
                 temperature=0.7,
                 max_tokens=4000,  # Increased for complex companies with many brands
                 response_format={"type": "json_object"}
-            )
+                )
 
             result_text = result['choices'][0]['message']['content'].strip()
 
@@ -1889,6 +1940,11 @@ class CampaignService:
             )
 
             result_text = response.choices[0].message.content.strip()
+            self._track_ai_response(
+                response, model=os.getenv("AD_CONTENT_MODEL_OPENAI", "gpt-5.6-terra"),
+                agent_name="campaign_copy", prompt=prompt, completion=result_text,
+                metadata={"provider": "openai", "purpose": "campaign_copy"},
+            )
 
             # Clean markdown
             if result_text.startswith("```"):

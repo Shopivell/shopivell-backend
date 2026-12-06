@@ -176,17 +176,17 @@ class ChatOpenRouter(BaseChatModel):
                 # Fire-and-forget usage tracking
                 try:
                     from modules.openrouter.context import ai_context
-                    from modules.openrouter.ai_usage_service import track_usage
+                    from modules.openrouter.ai_usage_service import track_provider_usage
                     ctx = ai_context.get()
-                    track_usage(
+                    track_provider_usage(
                         model=self.model,
-                        prompt_tokens=llm_output["prompt_tokens"],
-                        completion_tokens=llm_output["completion_tokens"],
-                        total_tokens=llm_output["total_tokens"],
+                        usage=usage,
                         agent_name=ctx.agent_name,
                         store_id=ctx.store_id,
                         user_id=ctx.user_id,
                         campaign_id=ctx.campaign_id,
+                        prompt_text=messages,
+                        completion_text=content,
                     )
                 except Exception as e:
                     logger.warning(f"[ChatOpenRouter] Usage tracking failed: {e}")
@@ -248,17 +248,17 @@ class ChatOpenRouter(BaseChatModel):
                 # Fire-and-forget usage tracking
                 try:
                     from modules.openrouter.context import ai_context
-                    from modules.openrouter.ai_usage_service import track_usage
+                    from modules.openrouter.ai_usage_service import track_provider_usage
                     ctx = ai_context.get()
-                    track_usage(
+                    track_provider_usage(
                         model=self.model,
-                        prompt_tokens=llm_output["prompt_tokens"],
-                        completion_tokens=llm_output["completion_tokens"],
-                        total_tokens=llm_output["total_tokens"],
+                        usage=usage,
                         agent_name=ctx.agent_name,
                         store_id=ctx.store_id,
                         user_id=ctx.user_id,
                         campaign_id=ctx.campaign_id,
+                        prompt_text=messages,
+                        completion_text=content,
                     )
                 except Exception as e:
                     logger.warning(f"[ChatOpenRouter] Usage tracking failed: {e}")

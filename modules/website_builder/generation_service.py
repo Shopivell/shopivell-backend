@@ -205,7 +205,8 @@ PRODUCTS ({len(products)} items):
         self,
         screen_type: str,
         context: str,
-        theme: Dict[str, Any]
+        theme: Dict[str, Any],
+        store_id: Optional[UUID] = None,
     ) -> str:
         """Generate a single page using AI"""
         if screen_type not in PROMPTS:
@@ -215,15 +216,18 @@ PRODUCTS ({len(products)} items):
         system_prompt = PROMPTS[screen_type]
 
         try:
-            response = await self.client.chat_completion(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": context}
-                ],
-                model="anthropic/claude-sonnet-4.6",
-                temperature=0.7,
-                max_tokens=8000
-            )
+            from modules.openrouter.context import set_ai_context
+            with set_ai_context(store_id=str(store_id) if store_id else None,
+                                agent_name="website_builder"):
+                response = await self.client.chat_completion(
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": context}
+                    ],
+                    model="anthropic/claude-sonnet-4.6",
+                    temperature=0.7,
+                    max_tokens=8000
+                )
 
             html = self._extract_html(response)
             html = self._apply_theme_colors(html, theme)
@@ -327,7 +331,7 @@ PRODUCTS ({len(products)} items):
 
                 logger.info(f"Generating {screen} for website {website.id}")
 
-                page_html = await self.generate_page(screen, context, theme)
+                page_html = await self.generate_page(screen, context, theme, store_id=website.store_id)
                 pages[screen] = page_html
 
             # Compile preview
@@ -404,15 +408,18 @@ PRODUCTS ({len(products)} items):
                 user_message=user_message
             )
 
-            response = await self.client.chat_completion(
-                messages=[
-                    {"role": "system", "content": "You are a web designer helping refine a website. Output only HTML."},
-                    {"role": "user", "content": prompt}
-                ],
-                model="anthropic/claude-sonnet-4.6",
-                temperature=0.5,
-                max_tokens=8000
-            )
+            from modules.openrouter.context import set_ai_context
+            with set_ai_context(store_id=str(website.store_id) if website.store_id else None,
+                                agent_name="website_builder_refine"):
+                response = await self.client.chat_completion(
+                    messages=[
+                        {"role": "system", "content": "You are a web designer helping refine a website. Output only HTML."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    model="anthropic/claude-sonnet-4.6",
+                    temperature=0.5,
+                    max_tokens=8000
+                )
 
             updated_html = self._extract_html(response)
 

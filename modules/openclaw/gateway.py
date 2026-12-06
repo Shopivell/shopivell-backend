@@ -44,6 +44,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from typing import Any
 
 import httpx
@@ -234,6 +235,58 @@ def _response_json(resp: httpx.Response, role: str) -> Any:
         raise output_error(role, "gateway response was not JSON") from None
 
 
+def _store_id_from_session(session_key: str) -> str | None:
+    """Recover a UUID store scope from the session key when callers omit it."""
+    match = re.search(
+        r"(?<![0-9a-f])([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?![0-9a-f])",
+        session_key or "", re.I,
+    )
+    if not match:
+        return None
+    try:
+        return str(uuid.UUID(match.group(1)))
+    except ValueError:
+        return None
+
+
+def _record_usage(
+    data: Any,
+    role: str,
+    session_key: str,
+    system_prompt: str,
+    user_text: str,
+    completion: str,
+    store_id: str | None = None,
+    user_id: str | None = None,
+    campaign_id: str | None = None,
+) -> None:
+    """Record OpenClaw/Hermes usage in Shopivell's central AI ledger.
+
+    OpenAI-compatible gateways normally return ``usage``.  If a gateway strips
+    it, the shared tracker records a clearly-marked text estimate instead of
+    silently losing the call.
+    """
+    try:
+        from modules.openrouter.ai_usage_service import track_provider_usage
+
+        _, _, model = _target(role)
+        ctx_store = store_id or _store_id_from_session(session_key)
+        track_provider_usage(
+            model=model,
+            usage=(data or {}).get("usage") if isinstance(data, dict) else {},
+            agent_name=f"openclaw:{agent_id(role)}",
+            store_id=ctx_store,
+            user_id=user_id,
+            campaign_id=campaign_id,
+            prompt_text=f"{system_prompt}\n{user_text}",
+            completion_text=completion,
+            request_metadata={"gateway": "hermes" if hermes_base() else "openclaw", "role": role},
+        )
+    except Exception as exc:
+        # Metering must never turn a successful agent response into a failure.
+        logger.warning("[OpenClaw][%s] usage tracking failed: %s", role, exc)
+
+
 def _transport_error(exc: Exception, role: str) -> HTTPException:
     logger.error("[OpenClaw][%s] gateway unreachable: %s", role, exc)
     return HTTPException(
@@ -249,6 +302,9 @@ async def ask(
     user_text: str,
     timeout: float = DEFAULT_TIMEOUT,
     images: list | None = None,
+    store_id: str | None = None,
+    user_id: str | None = None,
+    campaign_id: str | None = None,
 ) -> str:
     """One turn on one agent. Raises 503/502 - never falls back."""
     url, token, model = _target(role)
@@ -261,7 +317,10 @@ async def ask(
             )
     except httpx.RequestError as exc:
         raise _transport_error(exc, role) from exc
-    return _content(_response_json(resp, role), role)
+    data = _response_json(resp, role)
+    content = _content(data, role)
+    _record_usage(data, role, session_key, system_prompt, user_text, content, store_id, user_id, campaign_id)
+    return content
 
 
 async def ask_json(
@@ -272,9 +331,12 @@ async def ask_json(
     expect: str = "object",
     timeout: float = DEFAULT_TIMEOUT,
     images: list | None = None,
+    store_id: str | None = None,
+    user_id: str | None = None,
+    campaign_id: str | None = None,
 ) -> Any:
     return _parse_json(
-        await ask(role, session_key, system_prompt, user_text, timeout, images), role, expect
+        await ask(role, session_key, system_prompt, user_text, timeout, images, store_id, user_id, campaign_id), role, expect
     )
 
 
@@ -285,6 +347,9 @@ def ask_sync(
     user_text: str,
     timeout: float = DEFAULT_TIMEOUT,
     images: list | None = None,
+    store_id: str | None = None,
+    user_id: str | None = None,
+    campaign_id: str | None = None,
 ) -> str:
     """Blocking variant for callers that are not in the event loop (optimizer loop)."""
     url, token, model = _target(role)
@@ -297,7 +362,10 @@ def ask_sync(
             )
     except httpx.RequestError as exc:
         raise _transport_error(exc, role) from exc
-    return _content(_response_json(resp, role), role)
+    data = _response_json(resp, role)
+    content = _content(data, role)
+    _record_usage(data, role, session_key, system_prompt, user_text, content, store_id, user_id, campaign_id)
+    return content
 
 
 def ask_json_sync(
@@ -308,7 +376,10 @@ def ask_json_sync(
     expect: str = "object",
     timeout: float = DEFAULT_TIMEOUT,
     images: list | None = None,
+    store_id: str | None = None,
+    user_id: str | None = None,
+    campaign_id: str | None = None,
 ) -> Any:
     return _parse_json(
-        ask_sync(role, session_key, system_prompt, user_text, timeout, images), role, expect
+        ask_sync(role, session_key, system_prompt, user_text, timeout, images, store_id, user_id, campaign_id), role, expect
     )

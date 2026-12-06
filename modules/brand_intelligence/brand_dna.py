@@ -96,7 +96,7 @@ _DNA_SCHEMA = {
 }
 
 
-def _llm_json(prompt: str, model: Optional[str] = None) -> Dict[str, Any]:
+def _llm_json(prompt: str, model: Optional[str] = None, store_id: Optional[str] = None) -> Dict[str, Any]:
     """Shared LLM JSON helper: OpenRouter for vendor-prefixed models, OpenAI direct
     otherwise, with an OpenAI-direct retry when OpenRouter is out of credits (402)."""
     import re as _re
@@ -120,7 +120,16 @@ def _llm_json(prompt: str, model: Optional[str] = None) -> Dict[str, Any]:
                           "messages": [{"role": "user", "content": prompt}]},
                     timeout=120)
                 r.raise_for_status()
-                return r.json()["choices"][0]["message"]["content"]
+                body = r.json()
+                content = body["choices"][0]["message"]["content"]
+                from modules.openrouter.ai_usage_service import track_provider_usage
+                track_provider_usage(
+                    model=body.get("model") or os.getenv("BRAND_DNA_FALLBACK_MODEL", direct_model),
+                    usage=body.get("usage"), agent_name="brand_dna", store_id=store_id,
+                    prompt_text=prompt, completion_text=content,
+                    request_metadata={"provider": "openai", "purpose": "brand_dna"},
+                )
+                return content
             elif openrouter_key:
                 r = requests.post(
                     "https://openrouter.ai/api/v1/chat/completions",
@@ -132,7 +141,16 @@ def _llm_json(prompt: str, model: Optional[str] = None) -> Dict[str, Any]:
                           "max_tokens": 6000, "messages": [{"role": "user", "content": prompt}]},
                     timeout=180)
                 r.raise_for_status()
-                return r.json()["choices"][0]["message"]["content"]
+                body = r.json()
+                content = body["choices"][0]["message"]["content"]
+                from modules.openrouter.ai_usage_service import track_provider_usage
+                track_provider_usage(
+                    model=body.get("model") or model or os.getenv("OPENROUTER_BRAND_DNA_MODEL", "openai/gpt-4o-mini"),
+                    usage=body.get("usage"), agent_name="brand_dna", store_id=store_id,
+                    prompt_text=prompt, completion_text=content,
+                    request_metadata={"provider": "openrouter", "purpose": "brand_dna"},
+                )
+                return content
             return None
         except Exception as e:
             logger.warning("[BrandDNA] LLM attempt (router=%s) failed: %s", use_router, e)
@@ -324,7 +342,7 @@ def generate_brand_dna(store, website_text: str = "") -> Dict[str, Any]:
         model = os.getenv("BRAND_DNA_MODEL", "anthropic/claude-sonnet-4.6")
         data: Dict[str, Any] = {}
         for _attempt in range(3):   # an empty or malformed reply is usually transient; retry before falling back
-            data = _llm_json(prompt, model=model)
+            data = _llm_json(prompt, model=model, store_id=str(getattr(store, "id", "") or "") or None)
             usable = [_clean_profile(p) for p in ((data or {}).get("buyer_profiles") or [])] if isinstance(data, dict) else []
             if any(usable):
                 break
@@ -343,7 +361,7 @@ def generate_brand_dna(store, website_text: str = "") -> Dict[str, Any]:
                 "Complete this buyer profile for the business below. Return ONLY JSON containing exactly these "
                 f"missing fields: {json.dumps({f: _PROFILE_SCHEMA[f] for f in gaps})}\n\n"
                 f"BUSINESS: {name}: {kind}\nPROFILE SO FAR:\n{json.dumps({k: v for k, v in p.items() if v})[:2500]}",
-                model=model)
+                model=model, store_id=str(getattr(store, "id", "") or "") or None)
             if isinstance(fix, dict):
                 filled = _clean_profile({**p, **{f: fix.get(f) for f in gaps if fix.get(f)}})
                 if filled:
@@ -387,7 +405,8 @@ def generate_brand_dna(store, website_text: str = "") -> Dict[str, Any]:
                 "Complete the About summary for the business below. Return ONLY JSON containing exactly these fields: "
                 f"{json.dumps({k: _DNA_SCHEMA['about'][k] for k in about_gaps})}\n\n"
                 f"BUSINESS: {name}: {kind}\nWHAT THE OWNER SAYS: {desc[:600]}\n"
-                f"WEBSITE TEXT:\n{site[:4000]}", model=model)
+                f"WEBSITE TEXT:\n{site[:4000]}", model=model,
+                store_id=str(getattr(store, "id", "") or "") or None)
             if isinstance(fix, dict):
                 about = {**about, **{k: fix.get(k) for k in about_gaps if fix.get(k)}}
 

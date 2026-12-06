@@ -175,6 +175,7 @@ async def generate_goals(
         prompt,
         expect="array",
         timeout=180.0,
+        store_id=store_id,
     )
     if not isinstance(raw, list):
         raise gateway.output_error("goal", "expected a JSON array of goals")
@@ -290,6 +291,7 @@ async def generate_plan(
         prompt,
         expect="object",
         timeout=180.0,
+        store_id=store_id,
     )
     if not isinstance(raw, dict):
         raise gateway.output_error("planner", "expected a JSON plan object")
@@ -404,6 +406,7 @@ async def evaluate_progress(
         prompt,
         expect="object",
         timeout=180.0,
+        store_id=store_id,
     )
     if not isinstance(raw, dict):
         raise gateway.output_error("evaluator", "expected a JSON assessment object")
@@ -585,7 +588,8 @@ def _is_codex_rate_limit(exc: HTTPException) -> bool:
 
 
 def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
-                             images: Optional[List[str]] = None) -> Any:
+                             images: Optional[List[str]] = None,
+                             store_id: str = "") -> Any:
     """Run the same model-authored image-agent brief through a configured API key.
 
     This is deliberately limited to exhausted Codex gateway sessions. The normal
@@ -620,6 +624,9 @@ def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
                 max_tokens=1600,
             )
             text = response.choices[0].message.content or ""
+            usage = response.usage
+            usage_model = model
+            provider = "openai"
         else:
             import requests
             response = requests.post(
@@ -643,7 +650,25 @@ def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
             )
             if response.status_code >= 400:
                 raise RuntimeError(f"OpenRouter returned {response.status_code}: {response.text[:240]}")
-            text = (response.json().get("choices") or [{}])[0].get("message", {}).get("content") or ""
+            body = response.json()
+            text = (body.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+            usage = body.get("usage")
+            usage_model = body.get("model") or os.getenv("OPENROUTER_AD_DIRECTION_MODEL", "openai/gpt-4o-mini")
+            provider = "openrouter"
+        try:
+            from modules.openrouter.ai_usage_service import track_provider_usage
+            usage_dict = usage if isinstance(usage, dict) else {
+                "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                "completion_tokens": getattr(usage, "completion_tokens", 0),
+                "total_tokens": getattr(usage, "total_tokens", 0),
+            }
+            track_provider_usage(
+                model=usage_model, usage=usage_dict, agent_name="openclaw:ads-image-fallback",
+                store_id=store_id or None, prompt_text=f"{system_prompt}\n{user_text}",
+                completion_text=text, request_metadata={"provider": provider, "fallback": True},
+            )
+        except Exception as meter_exc:
+            logger.warning("[OpenClaw][image] fallback usage tracking failed: %s", meter_exc)
         logger.warning("[OpenClaw][image] Codex limit reached; art direction used configured direct model fallback")
         return gateway._parse_json(text, "image", expect)
     except HTTPException:
@@ -658,18 +683,19 @@ def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
 
 async def _ask_image_json(session_key: str, system_prompt: str, user_text: str,
                           expect: str, timeout: float,
-                          images: Optional[List[str]] = None) -> Any:
+                          images: Optional[List[str]] = None,
+                          store_id: str = "") -> Any:
     try:
         return await gateway.ask_json(
             "image", session_key, system_prompt, user_text,
-            expect=expect, timeout=timeout, images=images,
+            expect=expect, timeout=timeout, images=images, store_id=store_id,
         )
     except HTTPException as exc:
         if not _is_codex_rate_limit(exc):
             raise
         import asyncio
         return await asyncio.to_thread(
-            _direct_image_agent_json, system_prompt, user_text, expect, images
+            _direct_image_agent_json, system_prompt, user_text, expect, images, store_id
         )
 
 
@@ -679,12 +705,12 @@ def _ask_image_json_sync(system_prompt: str, user_text: str, expect: str,
     try:
         return gateway.ask_json_sync(
             "image", _session_key("image", store_id), system_prompt, user_text,
-            expect=expect, timeout=timeout, images=images,
+            expect=expect, timeout=timeout, images=images, store_id=store_id,
         )
     except HTTPException as exc:
         if not _is_codex_rate_limit(exc):
             raise
-        return _direct_image_agent_json(system_prompt, user_text, expect, images)
+        return _direct_image_agent_json(system_prompt, user_text, expect, images, store_id)
 
 
 async def art_direct_image(
@@ -704,6 +730,7 @@ async def art_direct_image(
         _session_key("image", store_id), IMAGE_AGENT_PROMPT,
         _image_direction_prompt(context, references), expect="object", timeout=180.0,
         images=[ref["url"] for ref in references],
+        store_id=store_id,
     )
     return _validate_image_direction(raw, references)
 
@@ -806,7 +833,7 @@ async def art_direct_image_set(
     raw = await _ask_image_json(
         _session_key("image", store_id), IMAGE_SET_AGENT_PROMPT,
         _image_set_prompt(context, variations, photos), expect="object",
-        timeout=240.0, images=thumbnails or None,
+        timeout=240.0, images=thumbnails or None, store_id=store_id,
     )
     return _validate_image_set(raw, variations, photos)
 

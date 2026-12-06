@@ -175,17 +175,17 @@ class OpenRouterClient:
                 # Fire-and-forget usage tracking
                 try:
                     from modules.openrouter.context import ai_context
-                    from modules.openrouter.ai_usage_service import track_usage
+                    from modules.openrouter.ai_usage_service import track_provider_usage
                     ctx = ai_context.get()
-                    track_usage(
+                    track_provider_usage(
                         model=model,
-                        prompt_tokens=usage.get('prompt_tokens', 0),
-                        completion_tokens=usage.get('completion_tokens', 0),
-                        total_tokens=usage.get('total_tokens', 0),
+                        usage=usage,
                         agent_name=ctx.agent_name,
                         store_id=ctx.store_id,
                         user_id=ctx.user_id,
                         campaign_id=ctx.campaign_id,
+                        prompt_text=messages,
+                        completion_text=(result.get('choices') or [{}])[0].get('message', {}).get('content', ''),
                     )
                 except Exception as e:
                     logger.warning(f"[OpenRouter] Usage tracking failed: {e}")
@@ -287,18 +287,18 @@ class OpenRouterClient:
                 try:
                     usage = result.get('usage', {})
                     from modules.openrouter.context import ai_context
-                    from modules.openrouter.ai_usage_service import track_usage
+                    from modules.openrouter.ai_usage_service import track_provider_usage
                     ctx = ai_context.get()
-                    track_usage(
+                    track_provider_usage(
                         model=model,
-                        prompt_tokens=usage.get('prompt_tokens', 0),
-                        completion_tokens=usage.get('completion_tokens', 0),
-                        total_tokens=usage.get('total_tokens', 0),
+                        usage=usage,
                         agent_name=ctx.agent_name,
                         store_id=ctx.store_id,
                         user_id=ctx.user_id,
                         campaign_id=ctx.campaign_id,
                         endpoint="images/generations",
+                        prompt_text=messages,
+                        completion_text=(result.get('choices') or [{}])[0].get('message', {}).get('content', ''),
                     )
                 except Exception as e:
                     logger.warning(f"[OpenRouter] Image usage tracking failed: {e}")
