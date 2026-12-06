@@ -161,13 +161,19 @@ def contipay_payment_state(result: Dict[str, Any]) -> str:
     # Ignore an envelope-level "Success"; only an actual payment state can
     # move an order to paid.
     states = []
+    codes = []
     for item in _walk_dicts(result):
+        if "statusCode" in item:
+            try:
+                codes.append(int(item["statusCode"]))
+            except (TypeError, ValueError):
+                pass
         for key in ("paymentStatus", "transactionStatus", "status"):
             value = item.get(key)
             if isinstance(value, str):
                 states.append(value.strip().lower())
-    if any(value in {"paid", "successful", "completed", "complete", "approved", "settled"} for value in states):
+    if 1 in codes or any(value in {"paid", "successful", "completed", "complete", "settled"} for value in states):
         return "paid"
-    if any(value in {"failed", "declined", "rejected", "cancelled", "canceled", "expired"} for value in states):
+    if any(code in {3, 4} for code in codes) or any(value in {"failed", "declined", "rejected", "cancelled", "canceled", "expired"} for value in states):
         return "failed"
     return "pending"

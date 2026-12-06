@@ -1016,23 +1016,29 @@ async def _refresh_contipay_order(order: CustomerOrder, store: Store, db: Sessio
     result = await contipay_request(
         "GET",
         "/acquire/payment",
-        params={"reference": provider_reference, "merchantId": merchant_id},
+        params={"merchantRef": provider_reference, "merchantId": merchant_id},
     )
     response_message = str(result.get("message") or "").lower()
     if "not found" in response_message or "was not found" in response_message:
         logger.info("ContiPay has not made order %s available to status lookup yet", order.order_number)
         return order.payment_status or "pending"
-    for item in (result, result.get("data") if isinstance(result.get("data"), dict) else {}):
-        returned_merchant = item.get("merchantId") or item.get("merchant_id")
-        if returned_merchant is not None and str(returned_merchant) != str(merchant_id):
-            raise HTTPException(status_code=502, detail="ContiPay returned a payment for another merchant")
-        returned_amount = item.get("amount")
-        if returned_amount is not None:
-            try:
-                if Decimal(str(returned_amount)).quantize(Decimal("0.01")) != Decimal(str(order.total_amount)).quantize(Decimal("0.01")):
-                    raise HTTPException(status_code=502, detail="ContiPay returned a payment amount that does not match this order")
-            except InvalidOperation as exc:
-                raise HTTPException(status_code=502, detail="ContiPay returned an invalid payment amount") from exc
+    transaction = result.get("transaction")
+    if not isinstance(transaction, dict):
+        raise HTTPException(status_code=502, detail="ContiPay returned no transaction to verify")
+    if str(transaction.get("merchantRef") or "") != provider_reference:
+        raise HTTPException(status_code=502, detail="ContiPay returned a payment for another order")
+    if str(transaction.get("merchantId") or "") != str(merchant_id):
+        raise HTTPException(status_code=502, detail="ContiPay returned a payment for another merchant")
+    if str(transaction.get("currencyCode") or "").upper() != str(store.currency or "USD").upper():
+        raise HTTPException(status_code=502, detail="ContiPay returned a payment in another currency")
+    expected_provider = tracking.get("contipay_provider_code")
+    if expected_provider and str(transaction.get("providerCode") or "").upper() != str(expected_provider).upper():
+        raise HTTPException(status_code=502, detail="ContiPay returned a payment from another provider")
+    try:
+        if Decimal(str(transaction.get("amount"))).quantize(Decimal("0.01")) != Decimal(str(order.total_amount)).quantize(Decimal("0.01")):
+            raise HTTPException(status_code=502, detail="ContiPay returned a payment amount that does not match this order")
+    except (InvalidOperation, TypeError) as exc:
+        raise HTTPException(status_code=502, detail="ContiPay returned an invalid payment amount") from exc
     payment_state = contipay_payment_state(result)
     if payment_state == "paid" and order.payment_status != "paid":
         order.payment_status = "paid"
@@ -1201,7 +1207,7 @@ async def storefront_contipay_callback(request: Request, db: Session = Depends(g
         raise HTTPException(status_code=400, detail="Invalid ContiPay callback") from exc
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid ContiPay callback")
-    reference = str(payload.get("reference") or "").strip()
+    reference = str(payload.get("merchantRef") or payload.get("reference") or "").strip()
     if not reference:
         raise HTTPException(status_code=400, detail="ContiPay callback is missing its reference")
     order = db.query(CustomerOrder).filter(CustomerOrder.order_number == reference).first()
@@ -1210,5 +1216,16 @@ async def storefront_contipay_callback(request: Request, db: Session = Depends(g
     store = db.query(Store).filter(Store.id == order.store_id).first()
     if not store:
         raise HTTPException(status_code=404, detail="Store not found")
+    # Webhooks are not signed by default. Record only payment metadata and
+    # confirm the final state through ContiPay's authenticated status endpoint.
+    import json
+    tracking = json.loads(order.tracking_info or "{}")
+    receipt = {key: payload.get(key) for key in ("merchantRef", "contiPayRef", "correlator", "statusCode", "status", "merchantId", "amount", "currencyCode", "providerCode") if payload.get(key) is not None}
+    receipts = tracking.get("contipay_webhook_receipts") or []
+    if receipt not in receipts:
+        receipts.append(receipt)
+        tracking["contipay_webhook_receipts"] = receipts[-20:]
+        order.tracking_info = json.dumps(tracking)
+        db.commit()
     await _refresh_contipay_order(order, store, db)
     return {"received": True}
