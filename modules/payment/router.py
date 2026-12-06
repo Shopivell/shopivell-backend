@@ -87,6 +87,56 @@ def _apply_store_discount(db: Session, store_id, amount: float, payment_method_l
 
 
 # Package Pricing Endpoints
+def _ensure_freemium_package_pricing(db: Session) -> None:
+    """Repair legacy package rows when pricing is first requested after deploy.
+
+    This is a small idempotent safeguard for deployments where the database is
+    shared with an older application instance and startup migrations are not
+    guaranteed to run on the first request.
+    """
+    premium = db.query(PackagePricing).filter(
+        PackagePricing.package_name == SubscriptionPlan.PREMIUM
+    ).first()
+    if not premium or float(premium.monthly_price or 0) == 49.99:
+        return
+
+    premium.monthly_price = 49.99
+    premium.annual_price = 499.90
+    premium.description = "For growing businesses that want custom branding, AI marketing, and advanced store tools."
+    premium.features = [
+        "Unlimited products", "Unlimited orders", "Remove Shopivell branding",
+        "Custom branding and domain", "9 AI campaign creatives/month",
+        "AI market research and ad copy", "Advanced delivery and order tools",
+        "Priority support", "Advanced analytics", "Inventory management",
+        "Discount codes", "Abandoned cart recovery", "SEO tools",
+    ]
+
+    business = db.query(PackagePricing).filter(
+        PackagePricing.package_name == SubscriptionPlan.BUSINESS
+    ).first()
+    if business:
+        business.monthly_price = 49.99
+        business.annual_price = 499.90
+        business.description = "For teams running multiple stores with shared administration and higher limits."
+        business.features = [
+            "Everything in the Growth plan", "Multiple stores from one dashboard",
+            "Team collaboration", "Higher product, order, storage, and API limits",
+            "Advanced WhatsApp automation", "Priority support",
+        ]
+
+    free = db.query(PackagePricing).filter(
+        PackagePricing.package_name == SubscriptionPlan.FREE
+    ).first()
+    if free:
+        free.description = "A permanent free storefront with products, orders, pickup, and delivery basics."
+        free.features = [
+            "Free storefront on a Shopivell subdomain", "Up to 10 products",
+            "Up to 50 orders/month", "Pickup and delivery settings", "Secure checkout",
+            "Mobile-friendly store", "Shopivell branding",
+        ]
+    db.commit()
+
+
 @payment_router.get("/packages", response_model=List[PackagePricingResponse])
 async def get_all_packages(
     active_only: bool = Query(True, description="Only return active packages"),
@@ -94,6 +144,7 @@ async def get_all_packages(
 ):
     """Get all package pricing"""
     try:
+        _ensure_freemium_package_pricing(db)
         query = db.query(PackagePricing)
         if active_only:
             query = query.filter(PackagePricing.is_active == True)
@@ -112,6 +163,7 @@ async def get_all_packages(
 async def compare_packages(db: Session = Depends(get_db)):
     """Compare all packages"""
     try:
+        _ensure_freemium_package_pricing(db)
         packages = db.query(PackagePricing).filter(
             PackagePricing.is_active == True
         ).all()
@@ -138,6 +190,7 @@ async def get_package(
 ):
     """Get specific package details"""
     try:
+        _ensure_freemium_package_pricing(db)
         package = db.query(PackagePricing).filter(
             PackagePricing.package_name == package_name,
             PackagePricing.is_active == True
