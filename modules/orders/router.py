@@ -1085,6 +1085,13 @@ async def create_public_contipay_order(order_data: PublicOrderCreate, db: Sessio
         raise HTTPException(status_code=400, detail="Enter the payer's national ID")
     card_method = selected_method.lower() in {"visa", "mastercard", "zimswitch"}
     account_number = re.sub(r"\s+", "", order_data.payment_account_number or "")
+    if selected_method.lower() in {"ecocash", "onemoney", "innbucks", "o'mari"}:
+        digits = re.sub(r"\D", "", account_number)
+        if digits.startswith("263") and len(digits) == 12:
+            digits = "0" + digits[3:]
+        elif len(digits) == 9 and digits.startswith("7"):
+            digits = "0" + digits
+        account_number = digits
     if not account_number:
         raise HTTPException(status_code=400, detail="Enter the phone or card number for the selected payment method")
     if card_method:
