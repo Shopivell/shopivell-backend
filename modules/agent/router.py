@@ -1,7 +1,7 @@
 # modules/agent/router.py
 """Agent chat API: conversations + one chat endpoint that can run tools."""
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -56,6 +56,15 @@ class ImageGenerationRequest(BaseModel):
     prompt: str
     reference_image: Optional[str] = None
     store_id: Optional[uuid.UUID] = None
+
+
+class CampaignCostEstimateRequest(BaseModel):
+    images: int = 1
+    include_brand_dna: bool = False
+    months: int = 1
+    refreshes_per_month: int = 0
+    refresh_images: int = 1
+    refresh_scope: Literal["creative_only", "copy_and_creative"] = "creative_only"
 
 
 @agent_router.post("/generate-image")
@@ -290,6 +299,20 @@ async def action_costs():
     """The central price table: what each AI action costs, in tokens."""
     from modules.agent.credit_costs import ACTION_COSTS
     return {"costs": [{"action": a, "cost": c} for a, c in ACTION_COSTS.items()]}
+
+
+@agent_router.post("/campaign-cost-estimate")
+async def campaign_cost_estimate(req: CampaignCostEstimateRequest):
+    """Forecast token usage for a campaign and its planned monthly refreshes."""
+    from modules.agent.credit_costs import campaign_cost_estimate as estimate
+    return estimate(
+        images=req.images,
+        include_brand_dna=req.include_brand_dna,
+        months=req.months,
+        refreshes_per_month=req.refreshes_per_month,
+        refresh_images=req.refresh_images,
+        refresh_scope=req.refresh_scope,
+    )
 
 
 @agent_router.get("/tool-costs", response_model=ToolCostsOut)
