@@ -206,6 +206,77 @@ async def startup_event():
     """Start background services on app boot."""
     import os
 
+    # Keep the live pricing table in sync with the freemium offer after deploys.
+    # This is idempotent and intentionally only updates package metadata and
+    # FREE subscriptions; it never deletes stores, orders, or payment records.
+    try:
+        from datetime import datetime
+        from database import SessionLocal
+        from modules.payment.models import PackagePricing, StoreSubscription, SubscriptionPlan
+
+        db = SessionLocal()
+        try:
+            premium = db.query(PackagePricing).filter(
+                PackagePricing.package_name == SubscriptionPlan.PREMIUM
+            ).first()
+            if premium:
+                premium.monthly_price = 49.99
+                premium.annual_price = 499.90
+                premium.description = (
+                    "For growing businesses that want custom branding, AI marketing, "
+                    "and advanced store tools."
+                )
+
+            business = db.query(PackagePricing).filter(
+                PackagePricing.package_name == SubscriptionPlan.BUSINESS
+            ).first()
+            if business:
+                business.monthly_price = 49.99
+                business.annual_price = 499.90
+                business.description = "For teams running multiple stores with shared administration and higher limits."
+
+            free = db.query(PackagePricing).filter(
+                PackagePricing.package_name == SubscriptionPlan.FREE
+            ).first()
+            if free:
+                free.description = "A permanent free storefront with products, orders, pickup, and delivery basics."
+
+            free_features = {
+                "storefront": True,
+                "delivery": True,
+                "pickup": True,
+                "shopivell_branding": True,
+                "custom_branding": False,
+                "max_products": 10,
+                "max_orders": 50,
+                "analytics": False,
+                "custom_domain": False,
+                "priority_support": False,
+            }
+            free_limits = {"api_calls_per_day": 100, "storage_mb": 100, "ai_calls": 0, "ai_tokens": 0}
+            for subscription in db.query(StoreSubscription).filter(
+                StoreSubscription.package_name == SubscriptionPlan.FREE
+            ).all():
+                subscription.trial_ends_at = None
+                subscription.current_period_end = datetime(9999, 12, 31)
+                features = dict(subscription.enabled_features or {})
+                features.update(free_features)
+                subscription.enabled_features = features
+                limits = dict(subscription.usage_limits or {})
+                limits.update(free_limits)
+                subscription.usage_limits = limits
+            db.commit()
+            logger.info("[Startup] Freemium pricing migration applied")
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+    except Exception as e:
+        # Pricing sync must not prevent the API from starting; the standalone
+        # scripts/apply_freemium_pricing.py remains available for retrying it.
+        logger.error(f"[Startup] Freemium pricing migration failed: {e}")
+
     # Start the durable background-job worker (embedding sync, etc. off the
     # request path). On by default; disable with ENABLE_JOB_WORKER=false.
     if os.getenv("ENABLE_JOB_WORKER", "true").strip().lower() in ("1", "true", "yes"):
