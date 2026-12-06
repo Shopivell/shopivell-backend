@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 from typing import Optional
 import uuid
@@ -1198,9 +1198,35 @@ async def storefront_contipay_status(order_number: str, db: Session = Depends(ge
     return {"order_number": order.order_number, "payment_status": order.payment_status or "pending"}
 
 
+async def _reconcile_contipay_callback_order(order_id: uuid.UUID) -> None:
+    from database import SessionLocal
+
+    with SessionLocal() as session:
+        order = session.query(CustomerOrder).filter(CustomerOrder.id == order_id).first()
+        if not order or order.payment_status == "paid":
+            return
+        store = session.query(Store).filter(Store.id == order.store_id).first()
+        if not store:
+            return
+        try:
+            await _refresh_contipay_order(order, store, session)
+        except Exception:
+            logger.exception("ContiPay callback reconciliation failed for order %s", order.order_number)
+
+
 @order_router.post("/public/contipay/callback")
-async def storefront_contipay_callback(request: Request, db: Session = Depends(get_db)):
+async def storefront_contipay_callback(request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """Treat callbacks only as a signal; confirm state with the authenticated status API."""
+    import hmac
+    import json
+    import os
+
+    expected_token = os.getenv("CONTIPAY_WEBHOOK_TOKEN", "").strip()
+    if expected_token:
+        authorization = request.headers.get("authorization", "")
+        supplied_token = authorization[7:] if authorization.startswith("Bearer ") else ""
+        if not hmac.compare_digest(supplied_token, expected_token):
+            raise HTTPException(status_code=401, detail="Invalid ContiPay webhook token")
     try:
         payload = await request.json()
     except Exception as exc:
@@ -1208,18 +1234,32 @@ async def storefront_contipay_callback(request: Request, db: Session = Depends(g
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid ContiPay callback")
     reference = str(payload.get("merchantRef") or payload.get("reference") or "").strip()
-    if not reference:
-        raise HTTPException(status_code=400, detail="ContiPay callback is missing its reference")
+    if not reference or payload.get("statusCode") is None:
+        raise HTTPException(status_code=400, detail="ContiPay callback is missing its reference or status")
     order = db.query(CustomerOrder).filter(CustomerOrder.order_number == reference).first()
     if not order or order.payment_method != "contipay":
         raise HTTPException(status_code=404, detail="ContiPay order not found")
     store = db.query(Store).filter(Store.id == order.store_id).first()
     if not store:
         raise HTTPException(status_code=404, detail="Store not found")
+    tracking = json.loads(order.tracking_info or "{}")
+    expected_merchant = tracking.get("contipay_merchant_id") or _contipay_merchant_id(store)
+    if payload.get("merchantId") is not None and str(payload["merchantId"]) != str(expected_merchant):
+        raise HTTPException(status_code=400, detail="ContiPay callback merchant does not match the order")
+    if payload.get("currencyCode") is not None and str(payload["currencyCode"]).upper() != str(store.currency or "USD").upper():
+        raise HTTPException(status_code=400, detail="ContiPay callback currency does not match the order")
+    if payload.get("providerCode") is not None and tracking.get("contipay_provider_code") and str(payload["providerCode"]).upper() != str(tracking["contipay_provider_code"]).upper():
+        raise HTTPException(status_code=400, detail="ContiPay callback provider does not match the order")
+    if payload.get("amount") is not None:
+        from decimal import Decimal, InvalidOperation
+        try:
+            if Decimal(str(payload["amount"])).quantize(Decimal("0.01")) != Decimal(str(order.total_amount)).quantize(Decimal("0.01")):
+                raise HTTPException(status_code=400, detail="ContiPay callback amount does not match the order")
+        except (InvalidOperation, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="ContiPay callback amount is invalid") from exc
     # Webhooks are not signed by default. Record only payment metadata and
     # confirm the final state through ContiPay's authenticated status endpoint.
-    import json
-    tracking = json.loads(order.tracking_info or "{}")
+    logger.info("ContiPay callback merchantRef=%s contiPayRef=%s correlator=%s statusCode=%s", reference, payload.get("contiPayRef"), payload.get("correlator"), payload.get("statusCode"))
     receipt = {key: payload.get(key) for key in ("merchantRef", "contiPayRef", "correlator", "statusCode", "status", "merchantId", "amount", "currencyCode", "providerCode") if payload.get(key) is not None}
     receipts = tracking.get("contipay_webhook_receipts") or []
     if receipt not in receipts:
@@ -1227,5 +1267,5 @@ async def storefront_contipay_callback(request: Request, db: Session = Depends(g
         tracking["contipay_webhook_receipts"] = receipts[-20:]
         order.tracking_info = json.dumps(tracking)
         db.commit()
-    await _refresh_contipay_order(order, store, db)
+    background_tasks.add_task(_reconcile_contipay_callback_order, order.id)
     return {"received": True}
