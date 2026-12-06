@@ -19,6 +19,7 @@ agent_router = APIRouter(prefix="/api/agent", tags=["agent"])
 
 # Token packages (demo top-up; swap for a payment provider webhook later).
 TOKEN_PACKAGES = [
+    {"id": "micro", "tokens": 2_500, "price_usd": 1, "label": "Mini"},
     {"id": "starter", "tokens": 50_000, "price_usd": 5, "label": "Starter"},
     {"id": "growth", "tokens": 250_000, "price_usd": 20, "label": "Growth"},
     {"id": "pro", "tokens": 1_000_000, "price_usd": 60, "label": "Pro"},
