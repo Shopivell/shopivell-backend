@@ -226,6 +226,13 @@ async def startup_event():
                     "For growing businesses that want custom branding, AI marketing, "
                     "and advanced store tools."
                 )
+                premium.features = [
+                    "Unlimited products", "Unlimited orders", "Remove Shopivell branding",
+                    "Custom branding and domain", "9 AI campaign creatives/month",
+                    "AI market research and ad copy", "Advanced delivery and order tools",
+                    "Priority support", "Advanced analytics", "Inventory management",
+                    "Discount codes", "Abandoned cart recovery", "SEO tools",
+                ]
 
             business = db.query(PackagePricing).filter(
                 PackagePricing.package_name == SubscriptionPlan.BUSINESS
@@ -234,12 +241,26 @@ async def startup_event():
                 business.monthly_price = 49.99
                 business.annual_price = 499.90
                 business.description = "For teams running multiple stores with shared administration and higher limits."
+                business.features = [
+                    "Everything in the Growth plan", "Multiple stores from one dashboard",
+                    "Team collaboration", "Higher product, order, storage, and API limits",
+                    "Advanced WhatsApp automation", "Priority support",
+                ]
 
             free = db.query(PackagePricing).filter(
                 PackagePricing.package_name == SubscriptionPlan.FREE
             ).first()
             if free:
                 free.description = "A permanent free storefront with products, orders, pickup, and delivery basics."
+                free.features = [
+                    "Free storefront on a Shopivell subdomain", "Up to 10 products",
+                    "Up to 50 orders/month", "Pickup and delivery settings", "Secure checkout",
+                    "Mobile-friendly store", "Shopivell branding",
+                ]
+
+            # Commit package metadata independently so a legacy subscription
+            # row cannot prevent the new price from becoming visible.
+            db.commit()
 
             free_features = {
                 "storefront": True,
