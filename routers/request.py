@@ -545,6 +545,19 @@ def matches_supplier_business(
         )
 
         result = response.choices[0].message.content.strip().lower()
+        try:
+            from modules.openrouter.ai_usage_service import track_provider_usage
+            usage = getattr(response, "usage", None)
+            if usage is not None and not isinstance(usage, dict):
+                usage = {"prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                         "completion_tokens": getattr(usage, "completion_tokens", 0),
+                         "total_tokens": getattr(usage, "total_tokens", 0)}
+            track_provider_usage(model="gpt-4o-mini", usage=usage or {},
+                                 agent_name="supplier_matcher", prompt_text=user_message,
+                                 completion_text=result,
+                                 request_metadata={"provider": "openai", "purpose": "supplier_match"})
+        except Exception as meter_exc:
+            logger.warning("[Requests] usage tracking failed: %s", meter_exc)
         return result == "yes"
 
     except Exception as e:

@@ -8,6 +8,7 @@ import json
 import re
 import base64
 import asyncio
+import logging
 from typing import Optional, Dict, Any, List
 from urllib.parse import urljoin, urlparse
 from pathlib import Path
@@ -18,6 +19,8 @@ import requests
 from bs4 import BeautifulSoup
 import phonenumbers
 from phonenumbers import PhoneNumberMatcher, PhoneNumberFormat
+
+logger = logging.getLogger(__name__)
 
 # Screenshot capture imports
 try:
@@ -33,6 +36,25 @@ load_dotenv()
 tavily_api_key = os.getenv("TAVILY_API_KEY")
 openai_api_key = os.getenv("OPENAI_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+
+
+def _track_scraping_usage(response, *, model: str, purpose: str,
+                          prompt: Any = None, completion: Any = None) -> None:
+    """Meter direct vision/extraction calls that do not use OpenRouterClient."""
+    try:
+        from modules.openrouter.ai_usage_service import track_provider_usage
+        usage = getattr(response, "usage", None)
+        if usage is not None and not isinstance(usage, dict):
+            usage = {
+                "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                "completion_tokens": getattr(usage, "completion_tokens", 0),
+                "total_tokens": getattr(usage, "total_tokens", 0),
+            }
+        track_provider_usage(model=model, usage=usage or {}, agent_name="store_scraper",
+                             prompt_text=prompt, completion_text=completion,
+                             request_metadata={"provider": "openai_compatible", "purpose": purpose})
+    except Exception as exc:
+        logger.warning("[ScrapingService] usage tracking failed: %s", exc)
 
 
 def _llm_client() -> OpenAI:
@@ -1785,6 +1807,7 @@ Return ONLY valid JSON:
                 max_tokens=300
             )
             result_text = response.choices[0].message.content.strip()
+            _track_scraping_usage(response, model="gpt-4o-mini", purpose="logo_vision", completion=result_text)
             if result_text.startswith("```"):
                 result_text = re.sub(r'^```(?:json)?\n?', '', result_text)
                 result_text = re.sub(r'\n?```$', '', result_text)
@@ -1887,6 +1910,7 @@ Return ONLY valid JSON:
             )
 
             result_text = response.choices[0].message.content.strip()
+            _track_scraping_usage(response, model="gpt-4o-mini", purpose="visual_vision", completion=result_text)
             if result_text.startswith("```"):
                 result_text = re.sub(r'^```(?:json)?\n?', '', result_text)
                 result_text = re.sub(r'\n?```$', '', result_text)
@@ -2047,6 +2071,7 @@ JSON FORMAT:
         )
 
         result_text = response.choices[0].message.content.strip()
+        _track_scraping_usage(response, model="gpt-4o-mini", purpose="store_extraction", completion=result_text)
 
         # Clean up the response
         if result_text.startswith("```"):
@@ -2438,6 +2463,7 @@ If no information can be extracted, return an empty array: []
         )
 
         result_text = response.choices[0].message.content.strip()
+        _track_scraping_usage(response, model="gpt-4o-mini", purpose="faq_extraction", completion=result_text)
 
         # Clean up the response
         if result_text.startswith("```"):
@@ -2567,6 +2593,7 @@ If no products/services found, return empty arrays."""
         )
 
         result_text = response.choices[0].message.content.strip()
+        _track_scraping_usage(response, model="gpt-4o", purpose="product_extraction", completion=result_text)
 
         # Clean up the response
         if result_text.startswith("```"):

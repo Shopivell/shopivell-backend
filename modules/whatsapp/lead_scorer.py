@@ -490,6 +490,21 @@ Provide your assessment as JSON:
             )
 
             response_text = response.choices[0].message.content.strip()
+            try:
+                from modules.openrouter.ai_usage_service import track_provider_usage
+                usage = getattr(response, "usage", None)
+                if usage is not None and not isinstance(usage, dict):
+                    usage = {
+                        "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                        "completion_tokens": getattr(usage, "completion_tokens", 0),
+                        "total_tokens": getattr(usage, "total_tokens", 0),
+                    }
+                track_provider_usage(model="gpt-4o-mini", usage=usage or {},
+                                     agent_name="whatsapp_lead_scorer", prompt_text=prompt,
+                                     completion_text=response_text,
+                                     request_metadata={"provider": "openai", "purpose": "lead_scoring"})
+            except Exception as meter_exc:
+                logger.warning("[LeadScorer] usage tracking failed: %s", meter_exc)
 
             # Validate with Pydantic first
             try:
