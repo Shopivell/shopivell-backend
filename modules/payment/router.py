@@ -811,9 +811,7 @@ async def get_store_subscription(
                     detail="Store not found"
                 )
 
-            # Create a real trial subscription in DB so it persists
-            from datetime import timedelta
-            trial_end = datetime.utcnow() + timedelta(days=30)
+            # Create a permanent free storefront subscription in DB so it persists.
             subscription = StoreSubscription(
                 store_id=store_id,
                 package_name=SubscriptionPlan.FREE,
@@ -822,18 +820,25 @@ async def get_store_subscription(
                 auto_renew=False,
                 subscribed_at=datetime.utcnow(),
                 current_period_start=datetime.utcnow(),
-                current_period_end=trial_end,
-                trial_ends_at=trial_end,
+                current_period_end=datetime(9999, 12, 31),
+                trial_ends_at=None,
                 enabled_features={
                     "max_products": 10,
                     "max_orders": 50,
                     "analytics": False,
                     "custom_domain": False,
-                    "priority_support": False
+                    "priority_support": False,
+                    "storefront": True,
+                    "delivery": True,
+                    "pickup": True,
+                    "shopivell_branding": True,
+                    "custom_branding": False
                 },
                 usage_limits={
                     "api_calls_per_day": 100,
-                    "storage_mb": 100
+                    "storage_mb": 100,
+                    "ai_calls": 0,
+                    "ai_tokens": 0
                 }
             )
             db.add(subscription)

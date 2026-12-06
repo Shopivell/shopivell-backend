@@ -608,25 +608,42 @@ class PaymentService:
             SubscriptionPlan.FREE: {
                 "max_products": 10,
                 "max_orders": 50,
+                "storefront": True,
+                "delivery": True,
+                "pickup": True,
+                "shopivell_branding": True,
                 "analytics": False,
                 "custom_domain": False,
+                "custom_branding": False,
                 "priority_support": False,
                 "social_posting": True,
                 "basic_store": True
             },
             SubscriptionPlan.PREMIUM: {
-                "max_products": 100,
-                "max_orders": 500,
+                "max_products": -1,
+                "max_orders": -1,
+                "storefront": True,
+                "delivery": True,
+                "pickup": True,
+                "shopivell_branding": False,
                 "analytics": True,
                 "custom_domain": True,
-                "priority_support": False,
+                "custom_branding": True,
+                "priority_support": True,
                 "social_posting": True,
                 "advanced_store": True,
-                "inventory_management": True
+                "inventory_management": True,
+                "ai_campaign_creatives_per_month": 9,
+                "customer_segments": True,
+                "whatsapp_automation": True
             },
             SubscriptionPlan.BUSINESS: {
-                "max_products": 1000,
-                "max_orders": 5000,
+                "max_products": -1,
+                "max_orders": -1,
+                "storefront": True,
+                "delivery": True,
+                "pickup": True,
+                "shopivell_branding": False,
                 "analytics": True,
                 "custom_domain": True,
                 "priority_support": True,
@@ -635,7 +652,10 @@ class PaymentService:
                 "inventory_management": True,
                 "multi_user_access": True,
                 "api_access": True,
-                "custom_branding": True
+                "custom_branding": True,
+                "ai_campaign_creatives_per_month": 9,
+                "customer_segments": True,
+                "whatsapp_automation": True
             }
         }
         
@@ -648,8 +668,8 @@ class PaymentService:
                 "monthly_bandwidth": "1GB",
                 "storage": "100MB",
                 "api_calls": 1000,
-                "ai_calls": 50,
-                "ai_tokens": 100_000,
+                "ai_calls": 0,
+                "ai_tokens": 0,
                 "support_response_time": "48h"
             },
             SubscriptionPlan.PREMIUM: {

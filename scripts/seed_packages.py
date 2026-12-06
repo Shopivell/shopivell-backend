@@ -41,34 +41,36 @@ def seed_packages():
         packages = [
             {
                 "package_name": SubscriptionPlan.FREE,
-                "description": "Perfect for getting started. Create your online store and start selling with essential features.",
+                "description": "A permanent free storefront with products, orders, pickup, and delivery basics.",
                 "monthly_price": 0.00,
                 "annual_price": 0.00,
                 "currency": "USD",
                 "features": [
+                    "Free storefront on a Shopivell subdomain",
                     "Up to 10 products",
                     "Up to 50 orders/month",
-                    "Basic store customization",
-                    "Social media posting",
-                    "Email support",
-                    "Mobile-friendly store",
+                    "Pickup and delivery settings",
                     "Secure checkout",
-                    "Basic analytics"
+                    "Mobile-friendly store",
+                    "Shopivell branding"
                 ],
                 "is_active": True
             },
             {
                 "package_name": SubscriptionPlan.PREMIUM,
-                "description": "For growing businesses. Unlock advanced features to scale your store and reach more customers.",
-                "monthly_price": 9.99,
-                "annual_price": 99.90,  # 2 months free
+                "description": "For growing businesses that want custom branding, AI marketing, and advanced store tools.",
+                "monthly_price": 49.99,
+                "annual_price": 499.90,  # 2 months free
                 "currency": "USD",
                 "features": [
-                    "Up to 100 products",
-                    "Up to 500 orders/month",
-                    "Advanced store customization",
-                    "Social media posting",
-                    "Priority email support",
+                    "Unlimited products",
+                    "Unlimited orders",
+                    "Remove Shopivell branding",
+                    "Custom branding and domain",
+                    "9 AI campaign creatives/month",
+                    "AI market research and ad copy",
+                    "Advanced delivery and order tools",
+                    "Priority support",
                     "Custom domain",
                     "Advanced analytics",
                     "Inventory management",
@@ -83,11 +85,11 @@ def seed_packages():
                 # the charged amount is monthly_price × quantity (pages/stores).
                 "package_name": SubscriptionPlan.BUSINESS,
                 "description": "Custom plan — run multiple pages or stores. Billed per page/store; a page is a store.",
-                "monthly_price": 14.99,   # price per page/store
-                "annual_price": None,     # Custom is billed monthly per page
+                "monthly_price": 49.99,   # price per page/store
+                "annual_price": 499.90,   # price per page/store, 2 months free
                 "currency": "USD",
                 "features": [
-                    "Everything in the Monthly plan",
+                    "Everything in the Growth plan",
                     "One Facebook page/account per store",
                     "Add as many pages/stores as you need",
                     "Manage every page from one dashboard",

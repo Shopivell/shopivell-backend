@@ -26,9 +26,9 @@ Payment processing and subscription management.
 - `POST /subscriptions/upgrade` - Upgrade plan
 
 ## Subscription Plans
-- FREE: 10 products, 50 orders
-- PREMIUM: 100 products, 500 orders - $9.99/mo
-- BUSINESS: 1000 products, 5000 orders - $29.99/mo
+- FREE: permanent storefront, 10 products, 50 orders, pickup and delivery
+- PREMIUM: unlimited products and orders, custom branding, AI tools - $49.99/mo
+- BUSINESS: $49.99 per page/store/mo with multi-store features
 
 ## Models
 - PaymentTransaction

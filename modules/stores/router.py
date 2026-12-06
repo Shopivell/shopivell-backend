@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 from typing import Any, Dict, Optional, List
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from database import get_db
 from utils.jwt_auth import CurrentUser, get_current_user, get_current_user_optional
@@ -376,15 +376,16 @@ async def complete_store_setup(
                     # Continue with other assets if one fails
             print(f"[Assets] Successfully queued {len(extracted_images)} assets for creation")
 
-        # Create default FREE trial subscription (14-day free trial)
+        # Create the permanent FREE storefront plan. Paid features remain gated
+        # by the subscription, but basic products, orders, pickup, and delivery
+        # are available without an expiry date.
         try:
             from modules.payment.models import StoreSubscription, SubscriptionPlan
             existing_sub = db.query(StoreSubscription).filter(
                 StoreSubscription.store_id == db_store.id
             ).first()
             if not existing_sub:
-                trial_end = datetime.utcnow() + timedelta(days=14)
-                trial_sub = StoreSubscription(
+                free_sub = StoreSubscription(
                     store_id=db_store.id,
                     package_name=SubscriptionPlan.FREE,
                     billing_period="monthly",
@@ -392,24 +393,31 @@ async def complete_store_setup(
                     auto_renew=False,
                     subscribed_at=datetime.utcnow(),
                     current_period_start=datetime.utcnow(),
-                    current_period_end=trial_end,
-                    trial_ends_at=trial_end,
+                    current_period_end=datetime(9999, 12, 31),
+                    trial_ends_at=None,
                     enabled_features={
                         "max_products": 10,
                         "max_orders": 50,
                         "analytics": False,
                         "custom_domain": False,
-                        "priority_support": False
+                        "priority_support": False,
+                        "storefront": True,
+                        "delivery": True,
+                        "pickup": True,
+                        "shopivell_branding": True,
+                        "custom_branding": False
                     },
                     usage_limits={
                         "api_calls_per_day": 100,
-                        "storage_mb": 100
+                        "storage_mb": 100,
+                        "ai_calls": 0,
+                        "ai_tokens": 0
                     }
                 )
-                db.add(trial_sub)
-                print(f"[Trial] Created 14-day free trial subscription for store {db_store.id}, expires {trial_end}")
-        except Exception as trial_err:
-            print(f"[Trial] Error creating trial subscription: {trial_err}")
+                db.add(free_sub)
+                print(f"[Free plan] Created permanent free storefront subscription for store {db_store.id}")
+        except Exception as free_plan_err:
+            print(f"[Free plan] Error creating free subscription: {free_plan_err}")
 
         # Deactivate the setup session
         setup_session.is_active = False
