@@ -151,6 +151,10 @@ TOOLS: List[Tool] = [
        path="/openclaw/stores/{store_id}/optimizer/status", root="/v1"),
     _t("weekly_report", "campaigns", "Weekly ad performance report. {store_id?}",
        path="/openclaw/stores/{store_id}/report/weekly", root="/v1"),
+    _t("campaign_analytics", "campaigns", "Saved campaign performance metrics from the Shopivell database. "
+       "{store_id?, campaign_id?, campaign_name?, days?: 1-365}. Use this for analytics questions; "
+       "it reports stored metrics and clearly says when none have synced yet.",
+       path="/url-campaigns/store/{store_id}"),
     _t("ad_settings", "campaigns", "A store's ad settings (budget limits, targeting). {store_id?}",
        path="/openclaw/stores/{store_id}/ad-settings", root="/v1"),
     _t("update_ad_settings", "campaigns", "Change ad settings. {store_id?, settings fields}", "PATCH",

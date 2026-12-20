@@ -20,6 +20,7 @@ import os
 import re
 import uuid
 from datetime import datetime
+from threading import Event
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -41,7 +42,8 @@ from modules.agent.models import AgentConversation, AgentMessage
 from modules.openclaw.marketing_skill_library import (marketing_skill_guidance,
                                                       marketing_skill_names,
                                                       named_marketing_skill_guidance)
-from modules.campaigns.models import CampaignGoal, CampaignStatus, UrlAdContent, UrlAdSet, UrlCampaign
+from modules.campaigns.models import (AdContentMetrics, CampaignGoal, CampaignStatus, UrlAdContent,
+                                      UrlAdSet, UrlCampaign)
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +93,13 @@ SYSTEM_HINT = (
     "'1:1 (square) image ad', and rows for the key choices (Concept, Model, Aspect ratio, "
     "Resolution, Product, Variations...) - 3 to 8 rows, short values. After the user "
     "confirms, the result appears in the chat; do not repeat the action.\n"
-    "Cheap/read-only tools (navigate, list_stores, list_campaigns, scrape_url) still run "
-    "immediately via \"tool\"."
+    "Cheap/read-only tools (navigate, list_stores, list_campaigns, campaign_analytics, scrape_url) still run "
+    "immediately via \"tool\". For campaign performance questions, use campaign_analytics to read "
+    "saved Shopivell database metrics and never guess; if no rows have synced, say that. Only use "
+    "campaign_insights through the existing Zernio integration if the user explicitly asks for live Meta figures. "
+    "For campaign creation, use the selected store context and propose create_campaign for confirmation. "
+    "If the user names a product, read that store's product catalogue first and use real product details. "
+    "Respect recorded thumbs-up/down feedback in earlier assistant messages when answering later turns."
 )
 
 # Flat token costs for tool side-effects. Tools that internally run their own LLM
@@ -168,16 +175,25 @@ def _history_text(message: AgentMessage) -> str:
                     lines.append(f"{len(result.get('variations') or [])} ad variations generated")
         elif part.get("type") == "tool":
             lines.append(f"Tool {part.get('tool')} status: {part.get('status')}")
+        elif part.get("type") == "feedback":
+            rating = "positive" if part.get("rating") == "up" else "negative"
+            reason = f" Reason: {part['reason']}" if part.get("reason") else ""
+            lines.append(f"The user rated this assistant response {rating}.{reason} Adapt future answers accordingly.")
     return "\n".join(lines)[:4000]
 
 
 class AgentService:
-    def __init__(self, db: Session, user_id: str, store_id: Optional[str] = None, auth_header: Optional[str] = None):
+    def __init__(self, db: Session, user_id: str, store_id: Optional[str] = None,
+                 auth_header: Optional[str] = None, cancel_event: Optional[Event] = None):
         self.db = db
         self.auth_header = auth_header
         self.user_id = user_id
         self.default_store_id = store_id
         self.low_balance_notice: Optional[str] = None
+        self.cancel_event = cancel_event
+
+    def _cancelled(self) -> bool:
+        return bool(self.cancel_event and self.cancel_event.is_set())
 
     # ---------------- LLM plumbing (same pattern as market_research) ----------------
     def _llm_ready(self) -> bool:
@@ -348,6 +364,59 @@ class AgentService:
                  .order_by(UrlCampaign.created_at.desc()).limit(8).all())
         return [{"campaign_id": str(c.id), "name": c.name, "status": c.status.value if c.status else None,
                  "goal": c.goal.value if c.goal else None, "daily_budget": c.daily_budget} for c in camps], {}
+
+    def _tool_campaign_analytics(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Summarize metrics already stored for this user's campaigns; never invent missing measurements."""
+        from datetime import timedelta
+        store = self._resolve_store(args.get("store_id"))
+        if not store:
+            raise ValueError("No accessible store was selected for campaign analytics.")
+        try:
+            days = max(1, min(int(args.get("days") or 30), 365))
+        except (TypeError, ValueError):
+            days = 30
+        query = self.db.query(UrlCampaign).filter(UrlCampaign.store_id == store.id)
+        campaign_id = args.get("campaign_id")
+        campaign_name = str(args.get("campaign_name") or "").strip()
+        if campaign_id:
+            query = query.filter(UrlCampaign.id == campaign_id)
+        elif campaign_name:
+            query = query.filter(UrlCampaign.name.ilike(f"%{campaign_name}%"))
+        campaigns = query.order_by(UrlCampaign.created_at.desc()).limit(8).all()
+        if campaign_id and not campaigns:
+            raise ValueError("That campaign was not found in the selected store.")
+        cutoff = datetime.utcnow() - timedelta(days=days)
+        output = []
+        for campaign in campaigns:
+            rows = (self.db.query(AdContentMetrics)
+                    .filter(AdContentMetrics.campaign_id == campaign.id,
+                            AdContentMetrics.date >= cutoff)
+                    .order_by(AdContentMetrics.date.desc()).all())
+            impressions = sum(int(m.impressions or 0) for m in rows)
+            clicks = sum(int(m.clicks or 0) for m in rows)
+            conversions = sum(int(m.conversions or 0) for m in rows)
+            spend = round(sum(float(m.spend or 0) for m in rows), 2)
+            weighted_roas = (sum(float(m.roas or 0) * float(m.spend or 0) for m in rows) / spend) if spend else None
+            latest = max((m.collected_at for m in rows if m.collected_at), default=None)
+            output.append({
+                "campaign_id": str(campaign.id), "name": campaign.name,
+                "status": campaign.status.value if campaign.status else None,
+                "goal": campaign.goal.value if campaign.goal else None,
+                "daily_budget": campaign.daily_budget,
+                "platform_campaign_ids": campaign.platform_campaign_ids or {},
+                "metric_source": "Shopivell database", "period_days": days, "metric_rows": len(rows),
+                "metrics_status": "available" if rows else "no_synced_metrics",
+                "impressions": impressions, "clicks": clicks, "conversions": conversions, "spend": spend,
+                "ctr_percent": round(clicks * 100 / impressions, 3) if impressions else None,
+                "cpc": round(spend / clicks, 3) if clicks else None,
+                "cpm": round(spend * 1000 / impressions, 3) if impressions else None,
+                "roas": round(weighted_roas, 3) if weighted_roas is not None else None,
+                "latest_sync_at": latest.isoformat() if latest else None,
+            })
+        return {"store_name": store.store_name, "source": "Shopivell database", "period_days": days,
+                "campaigns": output, "total_campaigns": len(output),
+                "message": ("Metrics are from saved campaign metric rows." if any(x["metric_rows"] for x in output)
+                            else "No campaign performance metrics have synced into Shopivell for this period yet.")}
 
     def _tool_scrape_url(self, args: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
         url = args.get("url") or ""
@@ -584,6 +653,8 @@ class AgentService:
             if name == "list_campaigns":
                 data, _ = self._tool_list_campaigns(args)
                 return data, "ok"
+            if name == "campaign_analytics":
+                return self._tool_campaign_analytics(args), "ok"
             if name == "scrape_url":
                 text, _ = self._tool_scrape_url(args)
                 return text[:1500], "ok"
@@ -662,8 +733,16 @@ class AgentService:
         total_used = 0
         went_negative = False
         for _ in range(3):  # up to 3 tool hops per user turn
+            if self._cancelled():
+                reply = "I stopped this turn at your request."
+                parts.append({"type": "turn", "status": "stopped"})
+                break
             raw, used = self._llm(llm_messages)
             total_used += used
+            if self._cancelled():
+                reply = "I stopped this turn at your request."
+                parts.append({"type": "turn", "status": "stopped"})
+                break
             if not raw:
                 reply = reply or "I couldn't reach the AI service just now - try again in a minute."
                 break
@@ -741,6 +820,11 @@ class AgentService:
                               "spec": tool_registry.spec_for(reg, args)})
                 break
 
+            if self._cancelled():
+                reply = "I stopped this turn at your request."
+                parts.append({"type": "turn", "status": "stopped"})
+                break
+
             # Flows that need the user's own Meta sign-in: report status, then hand over a button + steps.
             if reg and reg.handoff:
                 target = self._match_store(args, " ".join(user_texts)) or {}
@@ -772,6 +856,10 @@ class AgentService:
                 reply = "That action needs more AI credits. Top up and ask me again."
                 break
             result, status = self._run_tool(name, args)
+            if self._cancelled():
+                reply = "I stopped this turn at your request."
+                parts.append({"type": "turn", "status": "stopped"})
+                break
             total_used += TOOL_COSTS.get(name, DEFAULT_TOOL_COST)
             tool_part = {"type": "tool", "tool": name, "status": status, "args": {
                 k: v for k, v in args.items() if k != "prompt"}}
@@ -824,7 +912,7 @@ class AgentService:
 def _data_part(name: str, result: Any) -> Optional[Dict[str, Any]]:
     """A compact table for the chat UI from a read tool's JSON (a list of records or one record)."""
     if isinstance(result, dict):
-        for k in ("items", "results", "data", "accounts", "orders", "products", "customers", "pages", "conversations"):
+        for k in ("items", "results", "data", "accounts", "orders", "products", "customers", "campaigns", "pages", "conversations"):
             if isinstance(result.get(k), list):
                 result = result[k]
                 break

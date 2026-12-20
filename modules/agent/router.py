@@ -4,7 +4,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from database import get_db
@@ -50,6 +50,11 @@ class MessageOut(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     store_id: Optional[str] = None
+
+
+class MessageFeedbackRequest(BaseModel):
+    rating: Literal["up", "down"]
+    reason: Optional[str] = Field(default=None, max_length=1000)
 
 
 class ImageGenerationRequest(BaseModel):
@@ -102,8 +107,8 @@ def generate_image(request: ImageGenerationRequest,
         prompt = (
             "Create an image that follows this store's visual identity. "
             "Use the saved palette, typography, style, and real product references consistently. "
-            "Keep the top-left area visually clear for the exact logo that will be added after generation. "
-            "Do not draw, imitate, or invent a logo or different brand. Preserve real products. "
+            "Place the store's exact saved logo once in the top-left area using the supplied brand reference. "
+            "Do not duplicate, redraw, or invent a second logo or different brand. Preserve real products. "
             f"Brand contract: {json.dumps(contract, ensure_ascii=False, default=str)[:6000]}. "
             f"User request: {prompt}"
         )
@@ -118,10 +123,6 @@ def generate_image(request: ImageGenerationRequest,
     )
     if error or not image_data:
         raise HTTPException(status_code=502, detail=error or "The image model returned no image.")
-    if request.store_id and brand.get("logo_url"):
-        from modules.campaigns.service import CampaignService
-        logo_data = CampaignService._fetch_logo_url(str(brand["logo_url"]))
-        image_data = CampaignService._overlay_logo(image_data, logo_data, position="top-left")
     return {"image_url": "data:image/png;base64," + base64.b64encode(image_data).decode("ascii")}
 
 
@@ -224,6 +225,32 @@ async def get_messages(conversation_id: uuid.UUID,
             .order_by(AgentMessage.created_at.asc()).all())
     return [MessageOut(id=str(m.id), role=m.role, content=m.content, parts=m.parts,
                        created_at=m.created_at.isoformat() if m.created_at else None) for m in msgs]
+
+
+@agent_router.post("/conversations/{conversation_id}/messages/{message_id}/feedback")
+async def message_feedback(conversation_id: uuid.UUID, message_id: uuid.UUID, req: MessageFeedbackRequest,
+                           current_user: CurrentUser = Depends(get_current_user),
+                           db: Session = Depends(get_db)):
+    """Persist response feedback in conversation history for future agent turns."""
+    conv = (db.query(AgentConversation)
+            .filter(AgentConversation.id == conversation_id, AgentConversation.user_id == current_user.id)
+            .first())
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    msg = (db.query(AgentMessage)
+           .filter(AgentMessage.id == message_id, AgentMessage.conversation_id == conv.id,
+                   AgentMessage.role == "assistant")
+           .first())
+    if not msg:
+        raise HTTPException(status_code=404, detail="Assistant message not found")
+    parts = [p for p in (msg.parts or []) if not isinstance(p, dict) or p.get("type") != "feedback"]
+    parts.append({"type": "feedback", "rating": req.rating,
+                  "reason": (req.reason or "").strip()[:1000] or None})
+    msg.parts = parts
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(msg, "parts")
+    db.commit()
+    return {"ok": True, "rating": req.rating}
 
 
 @agent_router.get("/conversations/{conversation_id}/memory")
@@ -444,13 +471,29 @@ async def cancel_action(req: CancelActionRequest,
     return {"ok": True}
 
 
+@agent_router.post("/conversations/{conversation_id}/cancel")
+async def cancel_active_turn(conversation_id: uuid.UUID,
+                             current_user: CurrentUser = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+    conv = (db.query(AgentConversation)
+            .filter(AgentConversation.id == conversation_id, AgentConversation.user_id == current_user.id)
+            .first())
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    from modules.agent.turns import cancel_turn
+    return {"cancelled": cancel_turn(str(current_user.id), str(conversation_id))}
+
+
 @agent_router.post("/conversations/{conversation_id}/chat", response_model=MessageOut)
-async def chat(conversation_id: uuid.UUID, req: ChatRequest, request: Request,
-               current_user: CurrentUser = Depends(get_current_user),
-               db: Session = Depends(get_db)):
+def chat(conversation_id: uuid.UUID, req: ChatRequest, request: Request,
+         current_user: CurrentUser = Depends(get_current_user),
+         db: Session = Depends(get_db)):
     if not req.message or not req.message.strip():
         raise HTTPException(status_code=400, detail="Message is required")
-    svc = AgentService(db, current_user.id, req.store_id or current_user.store_id, request.headers.get("authorization"))
+    from modules.agent.turns import begin_turn, finish_turn
+    turn_event = begin_turn(str(current_user.id), str(conversation_id))
+    svc = AgentService(db, current_user.id, req.store_id or current_user.store_id,
+                       request.headers.get("authorization"), cancel_event=turn_event)
     try:
         result = svc.chat(conversation_id, req.message.strip())
     except InsufficientTokens as e:
@@ -466,6 +509,8 @@ async def chat(conversation_id: uuid.UUID, req: ChatRequest, request: Request,
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Agent turn failed: {e}")
+    finally:
+        finish_turn(str(current_user.id), str(conversation_id), turn_event)
     return MessageOut(id=result["message_id"], role="assistant", content=result["reply"],
                       parts=result["parts"], created_at=None,
                       tokens_used=result.get("tokens_used", 0),
