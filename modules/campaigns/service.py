@@ -1467,12 +1467,10 @@ class CampaignService:
     def _ad_image_jobs(self, campaign: Campaign, include_existing: bool = False) -> List[Tuple[Any, str, List[str]]]:
         """(ad content, image prompt, reference image URLs) for each ad lacking an image.
 
-        Every copy variation (Copy-A/B/C) gets its OWN creative for its angle. The
-        prompts, and which of the business's real photos each creative must copy,
-        are the ads-image OpenClaw agent's art direction: it is given the campaign,
-        all variations and the website photos themselves (as thumbnails), so the
-        scene is judged per variation instead of filled into a fixed template here.
-        The backend only attaches the photos it chose and renders its prompt."""
+        While campaign images are being validated, return one model-directed image job.
+        The art-direction agent receives the store URL, the first copy variation, and
+        real product photos. The resulting image is shared across the campaign's
+        otherwise image-less copy variations."""
         from modules.openclaw.agent_service import art_direct_image_set_sync
 
         sd = campaign.scraped_data if isinstance(campaign.scraped_data, dict) else {}
@@ -1499,6 +1497,7 @@ class CampaignService:
         # placement out of model input to prevent the model drawing a second wordmark.
         image_brand_contract = dict(visual_brand_contract)
         image_brand_contract.pop("logo", None)
+        image_brand_contract.pop("brand_name", None)
         if isinstance(image_brand_contract.get("consistency_rules"), list):
             image_brand_contract["consistency_rules"] = [
                 rule for rule in image_brand_contract["consistency_rules"]
@@ -1553,7 +1552,6 @@ class CampaignService:
         directions = art_direct_image_set_sync(
             {
                 "business": {
-                    "name": business,
                     "type": kind,
                     "location": place,
                     "products": products,
@@ -1566,7 +1564,7 @@ class CampaignService:
                     "has_website_screenshot": False,
                 },
             },
-            variations,
+            variations[:1],
             photos,
             thumbnails,
             store_id=store_id,
@@ -1576,9 +1574,21 @@ class CampaignService:
         locked_contract = json.dumps(
             image_brand_contract, ensure_ascii=False, sort_keys=True, default=str
         )[:6000]
-        for content, variation in zip(contents, variations):
+        if business:
+            locked_contract = re.sub(
+                re.escape(business), "the store", locked_contract, flags=re.IGNORECASE
+            )
+        for content, variation in zip(contents[:1], variations[:1]):
             direction = directions[variation["index"]]
             references = list(direction["photo_urls"])
+            direction_prompt = str(direction.get("prompt") or "")
+            # The URL is included in the art-direction brief as requested, but do not
+            # let its brand name become a second wordmark in the final rendered artwork.
+            for brand_term in (campaign.source_url or "", business):
+                if brand_term:
+                    direction_prompt = re.sub(
+                        re.escape(brand_term), "the store", direction_prompt, flags=re.IGNORECASE
+                    )
             support_text = str(content.description or "").strip()
             if not support_text:
                 support_text = str(variation.get("primary_text") or "").strip()[:120]
@@ -1601,7 +1611,7 @@ class CampaignService:
                 "Use the primary brand colour as a clear accent with compatible secondary and "
                 "neutral colours; do not introduce an unrelated saturated colour as a large field. "
                 "Keep the top-left area visually quiet and clear for the exact logo overlay. "
-                + direction["prompt"]
+                + direction_prompt
                 + " Final restriction: do not spell or draw the business name or any logo anywhere; "
                 + "leave the top-left logo area blank because the exact official logo is added afterward."
             )
@@ -1681,7 +1691,8 @@ class CampaignService:
         # One short review keeps the brand check useful without repeatedly
         # spending tokens or delaying every generated campaign image.
         try:
-            response = self.openai.chat.completions.create(
+            review_client = self.openai.with_options(max_retries=0)
+            response = review_client.chat.completions.create(
                 model=os.getenv("AD_IMAGE_REVIEW_MODEL", "gpt-4o-mini"),
                 messages=[
                     {"role": "system", "content": "Review this campaign image against the brand contract. Be concise and return JSON."},
@@ -1691,7 +1702,6 @@ class CampaignService:
                 max_tokens=300,
                 response_format={"type": "json_object"},
                 timeout=45,
-                max_retries=0,
             )
             review_text = response.choices[0].message.content or "{}"
             self._track_ai_response(
@@ -1807,13 +1817,11 @@ class CampaignService:
             return image_data
 
     def generate_campaign_images(self, campaign: Campaign) -> int:
-        """One image per copy variation, art-directed by that variation's approach.
+        """Generate one art-directed image, review it once, then share it across ad copies.
 
-        Each Copy-A/B/C gets its own creative (lifestyle moment, product mockup, split
-        concept) so the visual test matches the copy test. Images are generated in
-        parallel (HTTP only, off the DB session), then uploaded and linked one at a time.
-        AD_IMAGES_PER_CAMPAIGN caps the bill (0 = unlimited); ads past the cap fall back
-        to sharing the first generated image so every ad stays publishable."""
+        This keeps image spend low while the brand treatment is being validated. The
+        art-direction request includes the store URL and selected real product photos;
+        the exact logo is composited after generation."""
         from concurrent.futures import ThreadPoolExecutor
         from modules.assets.service import AssetService, generate_image_bytes
 
@@ -1864,9 +1872,10 @@ class CampaignService:
         # rather than showing none, so every ad set is complete (and publishable).
         first = next((c for c, _p, _r in jobs if c.media_url), None)
         if first:
-            for content, _p, _r in all_jobs:
-                if not content.media_url:
-                    content.asset_id, content.media_url = first.asset_id, first.media_url
+            for ad_set in campaign.ad_sets or []:
+                for content in ad_set.ad_contents or []:
+                    if not content.media_url:
+                        content.asset_id, content.media_url = first.asset_id, first.media_url
         self.db.commit()
         logger.info(f"[CampaignService] Generated {done}/{len(jobs)} ad images for campaign {campaign.id}")
         return done
