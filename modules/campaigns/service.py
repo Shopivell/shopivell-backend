@@ -1543,9 +1543,20 @@ class CampaignService:
 
         # OpenClaw's chat-completions endpoint accepts at most eight image_url
         # parts in one user turn. Keep photos and thumbnails in the same order.
-        candidates = fetch_photo_candidates(site_photos, limit=8)
-        photos = [{"url": url, "kind": f"photo {i} from {business}'s own website"}
-                  for i, (url, _uri) in enumerate(candidates, 1)]
+        # Let the art-direction model inspect the homepage screenshot for brand
+        # context, but do not hand the screenshot to the image renderer. Passing
+        # a full-page screenshot as an image-generation reference can make the
+        # renderer copy the page instead of creating a new ad.
+        agent_reference_urls = list(site_photos[:7])
+        if screenshot and screenshot not in agent_reference_urls:
+            agent_reference_urls.append(screenshot)
+        candidates = fetch_photo_candidates(agent_reference_urls, limit=8)
+        photos = [{
+            "url": url,
+            "kind": "homepage screenshot (visual context only; never reproduce)"
+            if screenshot and url == screenshot
+            else f"real photo {i} from {business}'s own website",
+        } for i, (url, _uri) in enumerate(candidates, 1)]
         thumbnails = [uri for _url, uri in candidates]
 
         directions = art_direct_image_set_sync(
@@ -1579,9 +1590,13 @@ class CampaignService:
             references = []
             if logo_reference_url:
                 references.append(logo_reference_url)
-            if screenshot:
-                references.append(screenshot)
-            references.extend(direction["photo_urls"])
+            # The homepage screenshot is used by the art-direction model only.
+            # Never send it to image generation as a reference image: some image
+            # models otherwise reproduce the website screenshot as the ad.
+            references.extend(
+                url for url in direction["photo_urls"]
+                if not screenshot or url.rstrip("/") != screenshot.rstrip("/")
+            )
             references = list(dict.fromkeys(references))[:4]
             direction_prompt = str(direction.get("prompt") or "")
             support_text = str(content.description or "").strip()
@@ -1602,7 +1617,9 @@ class CampaignService:
                 "Use the following exact ad copy in the artwork: "
                 + copy_instruction
                 + ". Render only the supplied ad copy, exactly and legibly; do not invent extra claims, "
-                "labels, or product specifications. Use the attached official logo reference exactly "
+                "labels, or product specifications. The homepage screenshot was used only for "
+                "brand and visual context; create a fresh ad scene and never reproduce the website, "
+                "its screenshot, browser frame, page layout, or UI. Use the attached official logo reference exactly "
                 "once in the top-left area, at a readable scale with clear space. Do not add a second logo, "
                 "shadow logo, repeated wordmark, or separate business-name text. Treat the website "
                 "screenshot as visual context; do not reproduce its header or logo. "

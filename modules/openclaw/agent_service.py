@@ -526,7 +526,7 @@ IMAGE_AGENT_PROMPT = marketing_system('image', 'The business input may contain v
 # Every variation index must appear exactly once.
 # """
 
-IMAGE_SET_AGENT_PROMPT = marketing_system('image', 'The business input contains visual_brand_contract. Treat it as immutable across the entire image set. Every prompt must repeat the same exact palette hierarchy, typography, aesthetic, logo placement and reference-image treatment, while varying only the scene and composition needed by the ad angle. The contract signature identifies the saved brand version and must never be altered. Return ONLY JSON {"prompts":[{"index":0,"prompt":"full image prompt","photos":[1],"use_screenshot":false}]}. Every supplied variation index must appear exactly once. Use only supplied photo numbers. Give distinct compositions matched to each angle and copy. Keep referenced branding/products faithful. Without a product reference use an illustrative concept or typography; do not fabricate the exact product.')
+IMAGE_SET_AGENT_PROMPT = marketing_system('image', 'The business input contains visual_brand_contract. Treat it as immutable across the entire image set. Every prompt must repeat the same exact palette hierarchy, typography, aesthetic, logo placement and reference-image treatment, while varying only the scene and composition needed by the ad angle. The contract signature identifies the saved brand version and must never be altered. Return ONLY JSON {"prompts":[{"index":0,"prompt":"full image prompt","photos":[1],"use_screenshot":false}]}. Every supplied variation index must appear exactly once. Use only supplied photo numbers that are real product/service photos. The homepage screenshot is for visual brand context only: never select it for the final image, never reproduce its page layout, and always set use_screenshot to false. Give distinct compositions matched to each angle and copy. Keep referenced branding/products faithful. Without a product reference use an illustrative concept or typography; do not fabricate the exact product.')
 
 
 def _json_block(value: Any, limit: int = 6000) -> str:
@@ -795,7 +795,7 @@ def _image_set_prompt(context: Dict[str, Any], variations: List[Dict[str, Any]],
         + _json_block(context)
         + "\n\n## Copy variations needing an image\n"
         + _json_block(variations, limit=9000)
-        + "\n\n## Candidate photos from the business's own website (attached in this order)\n"
+        + "\n\n## Candidate website references (attached in this order)\n"
         + ("\n".join(photo_lines) if photo_lines else "none")
         + "\n\nWrite one art direction per variation."
     )
@@ -831,7 +831,9 @@ def _validate_image_set(raw: Any, variations: List[Dict[str, Any]],
         out[index] = {
             "prompt": text,
             "photo_urls": picked,
-            "use_screenshot": item.get("use_screenshot") is not False,
+            # Homepage screenshots are art-direction context only and are never
+            # allowed into the final image-renderer reference list.
+            "use_screenshot": False,
         }
     missing = [i for i in wanted if i not in out]
     if missing:
