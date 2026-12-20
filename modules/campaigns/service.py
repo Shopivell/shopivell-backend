@@ -1493,18 +1493,18 @@ class CampaignService:
             visual_brand_contract = self._build_campaign_visual_contract(
                 sd, store_id=store_id, source_url=campaign.source_url or ""
             )
-        # The official logo is composited after generation. Keep its URL and logo
-        # placement out of model input to prevent the model drawing a second wordmark.
-        image_brand_contract = dict(visual_brand_contract)
-        image_brand_contract.pop("logo", None)
-        if isinstance(image_brand_contract.get("consistency_rules"), list):
-            image_brand_contract["consistency_rules"] = [
-                rule for rule in image_brand_contract["consistency_rules"]
-                if "logo" not in str(rule).lower()
-            ]
+        image_brand_contract = visual_brand_contract
         contract_assets = ((visual_brand_contract.get("imagery") or {}).get("real_reference_assets")
                            if isinstance(visual_brand_contract, dict) else []) or []
         site_photos = list(dict.fromkeys([str(url) for url in contract_assets + list(site_photos) if str(url)]))
+        screenshot = str(sd.get("screenshot_url") or "")
+        logo_reference_url = next((
+            str(url) for url in (
+                sd.get("logo_url"),
+                getattr(getattr(campaign, "store", None), "logo_url", None),
+            )
+            if str(url or "").startswith("http") and not str(url).lower().endswith(".svg")
+        ), "")
 
         variations: List[Dict[str, Any]] = []
         contents: List[Any] = []
@@ -1561,7 +1561,7 @@ class CampaignService:
                 "campaign": {
                     "name": campaign.name,
                     "objective": variations[0].get("campaign_objective"),
-                    "has_website_screenshot": False,
+                    "has_website_screenshot": bool(screenshot),
                 },
             },
             variations[:1],
@@ -1574,21 +1574,16 @@ class CampaignService:
         locked_contract = json.dumps(
             image_brand_contract, ensure_ascii=False, sort_keys=True, default=str
         )[:6000]
-        if business:
-            locked_contract = re.sub(
-                re.escape(business), "the store", locked_contract, flags=re.IGNORECASE
-            )
         for content, variation in zip(contents[:1], variations[:1]):
             direction = directions[variation["index"]]
-            references = list(direction["photo_urls"])
+            references = []
+            if logo_reference_url:
+                references.append(logo_reference_url)
+            if screenshot:
+                references.append(screenshot)
+            references.extend(direction["photo_urls"])
+            references = list(dict.fromkeys(references))[:4]
             direction_prompt = str(direction.get("prompt") or "")
-            # The URL is included in the art-direction brief as requested, but do not
-            # let its brand name become a second wordmark in the final rendered artwork.
-            for brand_term in (campaign.source_url or "", business):
-                if brand_term:
-                    direction_prompt = re.sub(
-                        re.escape(brand_term), "the store", direction_prompt, flags=re.IGNORECASE
-                    )
             support_text = str(content.description or "").strip()
             if not support_text:
                 support_text = str(variation.get("primary_text") or "").strip()[:120]
@@ -1603,17 +1598,20 @@ class CampaignService:
                 f"identical across this campaign: {locked_contract}. "
                 "Create a finished square social ad creative. Let the campaign image agent's "
                 "visual direction guide scene, layout, typography, and emotional tone. "
-                "Use the following exact copy in the artwork: "
+                f"Business website for context: {campaign.source_url or 'not supplied'}. "
+                "Use the following exact ad copy in the artwork: "
                 + copy_instruction
-                + ". Render only the supplied copy, exactly and legibly; do not invent extra claims, "
-                "brand names, labels, or product specifications. Do not draw or imitate the logo: "
-                "the application composites the store's exact official logo after generation. "
+                + ". Render only the supplied ad copy, exactly and legibly; do not invent extra claims, "
+                "labels, or product specifications. Use the attached official logo reference exactly "
+                "once in the top-left area, at a readable scale with clear space. Do not add a second logo, "
+                "shadow logo, repeated wordmark, or separate business-name text. Treat the website "
+                "screenshot as visual context; do not reproduce its header or logo. "
                 "Use the primary brand colour as a clear accent with compatible secondary and "
                 "neutral colours; do not introduce an unrelated saturated colour as a large field. "
-                "Keep the top-left area visually quiet and clear for the exact logo overlay. "
+                "Keep the top-left area clean for one official logo. "
                 + direction_prompt
-                + " Final restriction: do not spell or draw the business name or any logo anywhere; "
-                + "leave the top-left logo area blank because the exact official logo is added afterward."
+                + " Final logo instruction: place exactly one supplied official logo at top-left. "
+                + "Do not duplicate it or place a second wordmark elsewhere."
             )
             jobs.append((content, prompt, references))
         return jobs
@@ -1674,13 +1672,10 @@ class CampaignService:
 
         review_instructions = (
             "Review the generated image for visual palette and scene fit against the brand "
-            "contract. The image model renders the supplied ad copy, and the application "
-            "adds the store's exact logo after this "
-            "review. Assess only whether the main colors fit the palette and the scene is "
-            "relevant to the business. Never reject for spelling, pseudo-text, labels, or an "
-            "AI-drawn logo; the application covers the logo area with an opaque plate and "
-            "places the store's exact logo after review, so do not request another generation "
-            "attempt for logo artifacts. Reject only if an "
+            "contract. The image model renders the supplied ad copy and the attached logo "
+            "reference. Check that exactly one logo appears at the top-left, with no second "
+            "logo or standalone wordmark. Also assess palette and scene fit. Return any logo "
+            "duplication or placement issue in the issues array. Reject only if an "
             "unrelated saturated hue dominates or the scene is clearly unrelated. Return JSON "
             'only with keys "approved" (boolean), "issues" (short array).\n'
             f"Brand contract: {json.dumps(contract, ensure_ascii=False, default=str)[:3500]}\n"
@@ -1854,10 +1849,6 @@ class CampaignService:
                 logger.warning(f"[CampaignService] Ad image failed for '{content.headline}': {error}")
                 continue
             image_data = self._review_and_revise_brand_image(image_data, campaign, logo_data)
-            # The image model may still echo a logo from website references. Use an
-            # opaque backing plate so no generated wordmark can show through beneath
-            # the exact store asset.
-            image_data = self._overlay_logo(image_data, logo_data, position="top-left")
             asset, error = assets.save_generated_image(
                 campaign.store_id, image_data, content.headline or business,
                 description=content.primary_text, call_to_action=content.call_to_action, campaign_id=campaign.id,
