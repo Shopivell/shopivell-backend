@@ -1664,7 +1664,11 @@ class CampaignService:
         )
 
         current = image_data
-        for review_round in range(4):
+        # Review once, make one targeted revision when needed, then keep the
+        # best available image. Re-running the whole background job after a
+        # subjective/incorrect brand rejection caused several-minute loops and
+        # could discard otherwise usable generated art.
+        for review_round in range(2):
             draft_url = as_png_data_url(current)
             image_parts[0] = {"type": "image_url", "image_url": {"url": draft_url}}
             response = self.openai.chat.completions.create(
@@ -1676,6 +1680,8 @@ class CampaignService:
                 temperature=0,
                 max_tokens=500,
                 response_format={"type": "json_object"},
+                timeout=45,
+                max_retries=0,
             )
             review_text = response.choices[0].message.content or "{}"
             self._track_ai_response(
@@ -1690,11 +1696,12 @@ class CampaignService:
                 return current
             issues = review.get("issues") or ["brand consistency review requested a revision"]
             instructions = str(review.get("revision_instructions") or "; ".join(map(str, issues)))[:1200]
-            if review_round == 3:
-                raise RuntimeError(
-                    "Generated image did not pass brand review after three revisions: "
-                    + "; ".join(map(str, issues))[:500]
+            if review_round == 1:
+                logger.warning(
+                    "[CampaignService] Keeping revised image after final brand review for %s: %s",
+                    campaign.id, "; ".join(map(str, issues))[:300],
                 )
+                return current
 
             edit_prompt = (
                 "Revise the first supplied campaign image according to this visual review: "

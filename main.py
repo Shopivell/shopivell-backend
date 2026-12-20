@@ -344,7 +344,7 @@ async def health_check():
         "status": "healthy",
         # Expose the deployed release so CI and operators can distinguish a
         # healthy process from an older container that never picked up a build.
-        "release": "bb0cbcc",
+        "release": "campaign-image-review-bounded",
         "database": "connected",
         "cache": redis_health
     }
