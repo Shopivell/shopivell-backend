@@ -196,6 +196,46 @@ def fetch_photo_candidates(photos: List[str], limit: int = 16) -> List[Tuple[str
     logger.info(f"[SitePhotos] {len(candidates)} usable thumbnails from {len(photos or [])} photos")
     return candidates
 
+
+def rank_campaign_scene_photos(photos: List[str], limit: int = 7) -> List[str]:
+    """Prefer real scene/product photos over logos, awards, badges, and app art.
+
+    Scraped website image lists are in document order, which often puts the
+    company logo and award strip first. Sending only the first few images to the
+    art director makes those badges look like the product. URL hints provide a
+    cheap first pass; the art-direction model still chooses among the thumbnails.
+    """
+    blocked = (
+        "logo", "award", "50-year", "50year", "50px", "year", "iso", "icoca",
+        "certificate", "google", "app-store", "appstore", "play-store", "playstore",
+        "supplier", "megafest", "dahua", "suprema", "regal", "frampol", "impro-",
+        "technoswitch", "secu-exports", "storage-mart", "plantation-shutters",
+        "screenshot", "favicon", "icon",
+    )
+    preferred = (
+        "dsc", "img_", "image", "photo", "guard", "team", "staff", "uniform",
+        "vehicle", "camera", "cctv", "alarm", "security", "fence", "home",
+        "business", "office", "equipment", "service", "hero", "banner",
+    )
+    ranked: List[Tuple[int, int, str]] = []
+    for index, url in enumerate(photos or []):
+        clean_url = str(url or "").strip()
+        if not clean_url.startswith("http"):
+            continue
+        filename = clean_url.split("?", 1)[0].rsplit("/", 1)[-1].lower()
+        if any(token in filename for token in blocked):
+            continue
+        stem = filename.rsplit(".", 1)[0]
+        # Numeric media names on company sites are commonly award/certificate
+        # graphics. A camera-style filename such as DSC01006 remains eligible.
+        if re.fullmatch(r"\d{1,4}(?:[-_]\d+)?", stem):
+            continue
+        score = sum(1 for token in preferred if token in filename)
+        ranked.append((score, -index, clean_url))
+    ranked.sort(reverse=True)
+    ordered = [url for _score, _index, url in ranked]
+    return ordered[:limit]
+
 # Disabled legacy marketing instructions; imported library is active below.
 # AD_COPYWRITING_RULES = """COPYWRITING RULES (these override everything else in this prompt):
 # - GOAL: make the right person curious enough to stop scrolling and tap. Short and intriguing beats complete and informative - the ad starts the conversation, the website finishes it.
@@ -1498,14 +1538,6 @@ class CampaignService:
                            if isinstance(visual_brand_contract, dict) else []) or []
         site_photos = list(dict.fromkeys([str(url) for url in contract_assets + list(site_photos) if str(url)]))
         screenshot = str(sd.get("screenshot_url") or "")
-        logo_reference_url = next((
-            str(url) for url in (
-                sd.get("logo_url"),
-                getattr(getattr(campaign, "store", None), "logo_url", None),
-            )
-            if str(url or "").startswith("http") and not str(url).lower().endswith(".svg")
-        ), "")
-
         variations: List[Dict[str, Any]] = []
         contents: List[Any] = []
         ordered_sets = sorted(campaign.ad_sets or [], key=lambda s: s.created_at or datetime.min)
@@ -1547,7 +1579,7 @@ class CampaignService:
         # context, but do not hand the screenshot to the image renderer. Passing
         # a full-page screenshot as an image-generation reference can make the
         # renderer copy the page instead of creating a new ad.
-        agent_reference_urls = list(site_photos[:7])
+        agent_reference_urls = rank_campaign_scene_photos(site_photos, limit=7)
         if screenshot and screenshot not in agent_reference_urls:
             agent_reference_urls.append(screenshot)
         candidates = fetch_photo_candidates(agent_reference_urls, limit=8)
@@ -1558,6 +1590,9 @@ class CampaignService:
             else f"real photo {i} from {business}'s own website",
         } for i, (url, _uri) in enumerate(candidates, 1)]
         thumbnails = [uri for _url, uri in candidates]
+        preferred_scene_reference = next((
+            url for url, _uri in candidates if not screenshot or url.rstrip("/") != screenshot.rstrip("/")
+        ), "")
 
         directions = art_direct_image_set_sync(
             {
@@ -1587,12 +1622,12 @@ class CampaignService:
         )[:6000]
         for content, variation in zip(contents[:1], variations[:1]):
             direction = directions[variation["index"]]
-            references = []
-            if logo_reference_url:
-                references.append(logo_reference_url)
+            references: List[str] = []
             # The homepage screenshot is used by the art-direction model only.
             # Never send it to image generation as a reference image: some image
             # models otherwise reproduce the website screenshot as the ad.
+            if preferred_scene_reference:
+                references.append(preferred_scene_reference)
             references.extend(
                 url for url in direction["photo_urls"]
                 if not screenshot or url.rstrip("/") != screenshot.rstrip("/")
@@ -1617,18 +1652,19 @@ class CampaignService:
                 "Use the following exact ad copy in the artwork: "
                 + copy_instruction
                 + ". Render only the supplied ad copy, exactly and legibly; do not invent extra claims, "
-                "labels, or product specifications. The homepage screenshot was used only for "
-                "brand and visual context; create a fresh ad scene and never reproduce the website, "
-                "its screenshot, browser frame, page layout, or UI. Use the attached official logo reference exactly "
-                "once in the top-left area, at a readable scale with clear space. Do not add a second logo, "
-                "shadow logo, repeated wordmark, or separate business-name text. Treat the website "
-                "screenshot as visual context; do not reproduce its header or logo. "
+                "labels, or product specifications. Create a fresh scene that directly matches the "
+                "business type, products, services, and selected real-photo references. Do not depict "
+                "unrelated product categories. The homepage screenshot is brand context only; never "
+                "reproduce its page, screenshot, browser frame, layout, awards strip, or UI. Do not draw "
+                "any logo, badge, certification mark, or business-name wordmark. Leave the top-left "
+                "area clear; the exact official logo is added after generation. "
                 "Use the primary brand colour as a clear accent with compatible secondary and "
                 "neutral colours; do not introduce an unrelated saturated colour as a large field. "
-                "Keep the top-left area clean for one official logo. "
+                "Keep the top-left area clear for the exact logo overlay. "
                 + direction_prompt
-                + " Final logo instruction: place exactly one supplied official logo at top-left. "
-                + "Do not duplicate it or place a second wordmark elsewhere."
+                + " Final render instruction: make a new campaign creative, not a screenshot or "
+                "reproduction of any website reference. The official logo will be composited "
+                "after rendering, so do not draw any logo, badge, or business-name wordmark."
             )
             jobs.append((content, prompt, references))
         return jobs
@@ -1653,7 +1689,7 @@ class CampaignService:
         return CampaignService._fetch_logo_url(url)
 
     def _review_and_revise_brand_image(self, image_data: bytes, campaign: Campaign,
-                                       logo_data: Optional[bytes]) -> Tuple[bytes, List[str]]:
+                                       expected_context: str = "") -> Tuple[bytes, List[str]]:
         """Have a vision model check campaign artwork against its brand contract.
 
         If the draft invents or duplicates the business wordmark, or drifts from
@@ -1680,21 +1716,35 @@ class CampaignService:
         primary = palette.get("primary") or ""
         secondary = palette.get("secondary") or []
         draft_url = as_png_data_url(image_data)
-        logo_url = as_png_data_url(logo_data, 640) if logo_data else None
         image_parts = [
             {"type": "image_url", "image_url": {"url": draft_url}},
         ]
-        if logo_url:
-            image_parts.append({"type": "image_url", "image_url": {"url": logo_url}})
+
+        identity = sd.get("business_identity") if isinstance(sd.get("business_identity"), dict) else {}
+        store_profile = sd.get("store_profile") if isinstance(sd.get("store_profile"), dict) else {}
+        market_profile = ((sd.get("market_research") or {}).get("profile")
+                          if isinstance(sd.get("market_research"), dict) else {}) or {}
+        business_type = (identity.get("industry") or identity.get("business_type")
+                         or store_profile.get("business_type") or "")
+        products = market_profile.get("products") or []
+        subject = (
+            f"Business: {campaign.name or store_profile.get('name') or 'the store'}; "
+            f"business type: {business_type}; services/products: {products}; "
+            f"campaign message: {expected_context[:900]}"
+        )
 
         review_instructions = (
-            "Review the generated image for visual palette and scene fit against the brand "
-            "contract. The image model renders the supplied ad copy and the attached logo "
-            "reference. Check that exactly one logo appears at the top-left, with no second "
-            "logo or standalone wordmark. Also assess palette and scene fit. Return any logo "
-            "duplication or placement issue in the issues array. Reject only if an "
-            "unrelated saturated hue dominates or the scene is clearly unrelated. Return JSON "
+            "Review the draft image for visual palette and subject fit. The exact official logo "
+            "will be composited at the top-left after this review, so do not request a logo in "
+            "the draft and do not count its absence as an issue. Check that the actual scene is "
+            "clearly relevant to this business and campaign. Reject unrelated product categories "
+            "(for example food, supplements, or cosmetics for a security company), invented "
+            "products, award badges, or a scene that contradicts the supplied references. Check "
+            "that all visible copy matches the supplied headline and supporting line; reject "
+            "extra slogans or unrelated claims. Also reject an unrelated saturated hue dominating "
+            "the image. Return JSON "
             'only with keys "approved" (boolean), "issues" (short array).\n'
+            f"Expected subject: {subject}\n"
             f"Brand contract: {json.dumps(contract, ensure_ascii=False, default=str)[:3500]}\n"
             f"Primary colour: {primary}; secondary colours: {json.dumps(secondary, ensure_ascii=False)}."
         )
@@ -1868,16 +1918,22 @@ class CampaignService:
             if error or not image_data:
                 logger.warning(f"[CampaignService] Ad image failed for '{content.headline}': {error}")
                 continue
+            expected_context = " ".join(filter(None, (
+                f"Exact headline: {content.headline}" if content.headline else "",
+                f"Exact supporting line: {content.description}" if content.description else "",
+                f"Ad context: {content.primary_text}" if content.primary_text else "",
+            )))
             image_data, review_issues = self._review_and_revise_brand_image(
-                image_data, campaign, logo_data
+                image_data, campaign, expected_context
             )
             if review_issues:
                 correction_prompt = (
-                    "Edit the attached campaign image to fix the reviewer findings while "
-                    "preserving the scene, products, campaign copy, colours, and composition. "
-                    "Use the attached official logo reference exactly once, placed clearly at "
-                    "the top-left. Remove any extra, repeated, shadow, or misplaced logo and "
-                    "any standalone business-name wordmark. Reviewer findings: "
+                    "Create a corrected fresh campaign image using the supplied real scene "
+                    "references and exact ad copy. Fix the reviewer findings, keep the image "
+                    "strictly within the business's actual products/services, and leave a clear "
+                    "top-left space for the exact logo that will be added after rendering. Do not "
+                    "draw logos, badges, certification marks, or business-name wordmarks. "
+                    "Reviewer findings: "
                     + "; ".join(review_issues)
                 )
                 corrected_image, correction_error = generate_image_bytes(correction_prompt, _refs)
@@ -1892,6 +1948,7 @@ class CampaignService:
                         "[CampaignService] Brand-review correction failed for campaign %s: %s",
                         campaign.id, correction_error,
                     )
+            image_data = self._overlay_logo(image_data, logo_data, position="top-left")
             asset, error = assets.save_generated_image(
                 campaign.store_id, image_data, content.headline or business,
                 description=content.primary_text, call_to_action=content.call_to_action, campaign_id=campaign.id,
