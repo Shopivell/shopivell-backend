@@ -236,6 +236,114 @@ def rank_campaign_scene_photos(photos: List[str], limit: int = 7) -> List[str]:
     ordered = [url for _score, _index, url in ranked]
     return ordered[:limit]
 
+
+def discover_campaign_page_photos(source_url: str, focus_text: str, limit: int = 5) -> List[str]:
+    """Fetch image references from same-site pages that match this ad's offer.
+
+    Product or service images often live on a linked detail page rather than the
+    homepage. Rank internal links from the campaign's actual copy, then return the
+    matching page's real image URLs for the vision director to choose from.
+    """
+    from urllib.parse import urljoin, urlparse
+
+    source = str(source_url or "").strip()
+    if not source.startswith(("http://", "https://")):
+        return []
+    try:
+        import httpx
+        from bs4 import BeautifulSoup
+
+        parsed_source = urlparse(source)
+        source_host = (parsed_source.hostname or "").lower()
+        if not source_host:
+            return []
+        stop_words = {
+            "the", "and", "for", "with", "from", "your", "you", "our", "this", "that",
+            "made", "easy", "ways", "best", "more", "business", "businesses", "service",
+            "services", "solutions", "discover", "learn", "simple", "simplify", "help",
+            "secure", "security", "online", "payment", "payments", "customer", "customers",
+        }
+        focus_tokens = {
+            token for token in re.findall(r"[a-z0-9]+", str(focus_text or "").lower())
+            if len(token) >= 3 and token not in stop_words
+        }
+        if not focus_tokens:
+            return []
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; ShopivellCampaign/1.0)"}
+        with httpx.Client(timeout=18.0, follow_redirects=True, headers=headers) as client:
+            home = client.get(source)
+            if home.status_code != 200 or "html" not in home.headers.get("content-type", "").lower():
+                return []
+            soup = BeautifulSoup(home.text, "html.parser")
+            page_scores: Dict[str, int] = {}
+            for anchor in soup.find_all("a", href=True):
+                href = urljoin(str(home.url), str(anchor.get("href") or ""))
+                parsed = urlparse(href)
+                host = (parsed.hostname or "").lower()
+                if host != source_host and not host.endswith("." + source_host):
+                    continue
+                if parsed.path.rstrip("/") == parsed_source.path.rstrip("/"):
+                    continue
+                if any(part in parsed.path.lower() for part in ("contact", "privacy", "terms", "login", "register")):
+                    continue
+                label = " ".join((anchor.get_text(" ", strip=True), str(anchor.get("title") or ""), parsed.path))
+                label_tokens = set(re.findall(r"[a-z0-9]+", label.lower()))
+                overlap = focus_tokens & label_tokens
+                if not overlap:
+                    continue
+                score = len(overlap) * 10
+                if any(part in parsed.path.lower() for part in ("product", "solution", "service", "offer")):
+                    score += 5
+                page_scores[href.split("#", 1)[0]] = max(page_scores.get(href.split("#", 1)[0], 0), score)
+
+            if not page_scores:
+                return []
+            pages = [url for url, _score in sorted(page_scores.items(), key=lambda item: item[1], reverse=True)[:2]]
+            images: List[str] = []
+            for page_url in pages:
+                response = client.get(page_url)
+                if response.status_code != 200 or "html" not in response.headers.get("content-type", "").lower():
+                    continue
+                page = BeautifulSoup(response.text, "html.parser")
+                for image in page.find_all("img"):
+                    in_chrome = False
+                    for parent in image.parents:
+                        parent_name = getattr(parent, "name", "")
+                        if parent_name in ("body", "html"):
+                            break
+                        if parent_name in ("header", "nav", "footer", "aside"):
+                            in_chrome = True
+                            break
+                        parent_meta = " ".join(str(parent.get(key) or "") for key in ("class", "id")).lower()
+                        if parent_name in ("ul", "li") and any(
+                            term in parent_meta for term in ("navigation", "menu", "footer", "sidebar")
+                        ):
+                            in_chrome = True
+                            break
+                    if in_chrome:
+                        continue
+                    src = (image.get("src") or image.get("data-src") or image.get("data-lazy-src") or
+                           image.get("data-original") or "").strip()
+                    srcset = str(image.get("srcset") or image.get("data-srcset") or "").strip()
+                    if srcset:
+                        src = srcset.split(",")[-1].strip().split(" ")[0] or src
+                    candidate = urljoin(page_url, src)
+                    if not candidate.startswith("http") or candidate.startswith("data:"):
+                        continue
+                    if any(token in candidate.lower() for token in (
+                        "logo", "favicon", "award", "certificate", "icon", "loader", "preloader",
+                        "app-store", "google-play"
+                    )):
+                        continue
+                    if candidate not in images:
+                        images.append(candidate)
+                    if len(images) >= limit:
+                        return images
+            return images
+    except Exception as exc:
+        logger.info("[SitePhotos] Campaign-specific page discovery skipped: %s", exc)
+        return []
+
 # Disabled legacy marketing instructions; imported library is active below.
 # AD_COPYWRITING_RULES = """COPYWRITING RULES (these override everything else in this prompt):
 # - GOAL: make the right person curious enough to stop scrolling and tap. Short and intriguing beats complete and informative - the ad starts the conversation, the website finishes it.
@@ -1596,7 +1704,21 @@ class CampaignService:
         # context, but do not hand the screenshot to the image renderer. Passing
         # a full-page screenshot as an image-generation reference can make the
         # renderer copy the page instead of creating a new ad.
-        agent_reference_urls = rank_campaign_scene_photos(site_photos, limit=7)
+        focus_text = " ".join((
+            campaign.name or "",
+            str(variations[0].get("headline") or ""),
+            str(variations[0].get("primary_text") or ""),
+            str(variations[0].get("scene") or ""),
+        ))
+        campaign_page_photos = discover_campaign_page_photos(
+            campaign.source_url or "", focus_text, limit=5
+        )
+        # Matching product/service pages lead the reference set. The homepage
+        # remains available for visual identity, but does not crowd out the actual
+        # offer with generic team, award, or company imagery.
+        agent_reference_urls = list(dict.fromkeys(
+            campaign_page_photos + rank_campaign_scene_photos(site_photos, limit=7)
+        ))[:7]
         if screenshot and screenshot not in agent_reference_urls:
             agent_reference_urls.append(screenshot)
         candidates = fetch_photo_candidates(agent_reference_urls, limit=8)
@@ -1604,6 +1726,8 @@ class CampaignService:
             "url": url,
             "kind": "homepage screenshot (visual context only; never reproduce)"
             if screenshot and url == screenshot
+            else "image from a same-site page matching the campaign offer"
+            if url in campaign_page_photos
             else f"real photo {i} from {business}'s own website",
         } for i, (url, _uri) in enumerate(candidates, 1)]
         thumbnails = [uri for _url, uri in candidates]
@@ -1671,7 +1795,9 @@ class CampaignService:
                 + ". Render only the supplied ad copy, exactly and legibly; do not invent extra claims, "
                 "labels, or product specifications. Create a fresh scene that directly matches the "
                 "business type, products, services, and selected real-photo references. Do not depict "
-                "unrelated product categories. The homepage screenshot is brand context only; never "
+                "unrelated product categories. Prefer real images from linked pages that match the "
+                "specific offer in this creative, and avoid a generic group or meeting scene if those "
+                "references show the actual service, product, or customer workflow. The homepage screenshot is brand context only; never "
                 "reproduce its page, screenshot, browser frame, layout, awards strip, or UI. Do not draw "
                 "any logo, badge, certification mark, or business-name wordmark. Leave the top-left "
                 "area clear; the exact official logo is added after generation. "
@@ -1703,10 +1829,19 @@ class CampaignService:
         picks up brand colours/theme during generation, just not composited as a literal logo."""
         sd = campaign.scraped_data if isinstance(campaign.scraped_data, dict) else {}
         url = str(sd.get("logo_url") or "")
-        if not (url.startswith("http") and not url.lower().endswith(".svg")):
-            store_logo = str(getattr(getattr(campaign, "store", None), "logo_url", "") or "")
-            url = store_logo if store_logo.startswith("http") and not store_logo.lower().endswith(".svg") else ""
         source_url = str(getattr(campaign, "source_url", "") or "")
+        # Resolve the logo from the live page header. Brand-intelligence extraction
+        # can mistake a hero or linked-card image for a logo, so the actual header
+        # asset takes precedence when it can be identified.
+        if source_url:
+            header_logo_url = CampaignService._extract_logo_url(source_url)
+            if header_logo_url:
+                url = header_logo_url
+                sd["logo_url"] = header_logo_url
+                campaign.scraped_data = sd
+        if not url.startswith("http"):
+            store_logo = str(getattr(getattr(campaign, "store", None), "logo_url", "") or "")
+            url = store_logo if store_logo.startswith("http") else ""
         logo_data = CampaignService._fetch_logo_url(url) if url else None
         if logo_data:
             try:
@@ -1734,7 +1869,8 @@ class CampaignService:
         return logo_data
 
     def _review_and_revise_brand_image(self, image_data: bytes, campaign: Campaign,
-                                       expected_context: str = "") -> Tuple[bytes, List[str]]:
+                                       expected_context: str = "",
+                                       reference_urls: Optional[List[str]] = None) -> Tuple[bytes, List[str]]:
         """Have a vision model check campaign artwork against its brand contract.
 
         If the draft invents or duplicates the business wordmark, or drifts from
@@ -1764,6 +1900,13 @@ class CampaignService:
         image_parts = [
             {"type": "image_url", "image_url": {"url": draft_url}},
         ]
+        reference_candidates = fetch_photo_candidates(reference_urls or [], limit=3)
+        if reference_candidates:
+            image_parts.append({"type": "text", "text": "Real images from matching pages on the business website, for subject comparison:"})
+            image_parts.extend(
+                {"type": "image_url", "image_url": {"url": reference_uri}}
+                for _reference_url, reference_uri in reference_candidates
+            )
 
         identity = sd.get("business_identity") if isinstance(sd.get("business_identity"), dict) else {}
         store_profile = sd.get("store_profile") if isinstance(sd.get("store_profile"), dict) else {}
@@ -1783,7 +1926,9 @@ class CampaignService:
             "will be composited at the top-left after this review, so do not request a logo in "
             "the draft and do not count its absence as an issue. Check that the actual scene is "
             "clearly relevant to this business and campaign. Reject unrelated product categories, "
-            "invented products, award badges, or a scene that contradicts the supplied references. Check "
+            "invented products, award badges, or a scene that contradicts the supplied references. "
+            "Prefer an image that communicates the specific offer and workflow visible in matching "
+            "site references over a generic people or meeting scene. Check "
             "for physically plausible poses and device use: when a person is using a screen, "
             "their gaze, hand grip, and screen orientation should agree naturally. Reject a "
             "screen that faces away from its user or a visibly twisted grip. Check "
@@ -1836,7 +1981,7 @@ class CampaignService:
     @staticmethod
     def _fetch_logo_url(url: str) -> Optional[bytes]:
         """Download a raster logo, including the WAF-safe fallback used by campaigns."""
-        if not (url.startswith("http") and not url.lower().endswith(".svg")):
+        if not url.startswith("http"):
             return None
         # A bare "Mozilla/5.0" User-Agent with no other browser-like headers is exactly what
         # WAFs (Cloudflare etc.) fingerprint and block from datacenter IPs - confirmed live:
@@ -1853,7 +1998,30 @@ class CampaignService:
             import requests as _requests
             r = _requests.get(url, timeout=15, headers=headers)
             if r.status_code == 200 and r.content:
-                return r.content
+                if url.lower().split("?", 1)[0].endswith(".svg") or "image/svg+xml" in r.headers.get("content-type", "").lower():
+                    try:
+                        import base64
+                        from playwright.sync_api import sync_playwright
+                        encoded_svg = base64.b64encode(r.content).decode("ascii")
+                        html = (
+                            '<html><body style="margin:0;background:transparent">'
+                            f'<img id="campaign-logo" src="data:image/svg+xml;base64,{encoded_svg}" '
+                            'style="display:block;width:1400px;height:900px;object-fit:contain" />'
+                            '</body></html>'
+                        )
+                        with sync_playwright() as playwright:
+                            browser = playwright.chromium.launch(headless=True)
+                            page = browser.new_page(viewport={"width": 1400, "height": 900}, device_scale_factor=2)
+                            page.set_content(html, wait_until="load")
+                            page.locator("#campaign-logo").evaluate("img => img.decode()")
+                            rendered = page.locator("#campaign-logo").screenshot(type="png", omit_background=True)
+                            browser.close()
+                        return rendered
+                    except Exception as svg_error:
+                        logger.warning("[CampaignService] SVG logo rasterization failed (%s): %s", url, svg_error)
+                        # Continue to the screenshot service fallback below.
+                else:
+                    return r.content
             logger.warning(f"[CampaignService] Logo fetch got HTTP {r.status_code} ({url}); "
                             f"trying ScreenshotOne fallback.")
         except Exception as e:
@@ -1971,7 +2139,7 @@ class CampaignService:
                 f"Ad context: {content.primary_text}" if content.primary_text else "",
             )))
             image_data, review_issues = self._review_and_revise_brand_image(
-                image_data, campaign, expected_context
+                image_data, campaign, expected_context, reference_urls=_refs
             )
             if review_issues:
                 correction_prompt = (
@@ -2475,7 +2643,7 @@ class CampaignService:
                 for image in soup.find_all("img"):
                     src = (image.get("src") or image.get("data-src") or
                            image.get("data-lazy-src") or "").strip()
-                    srcset = str(image.get("srcset") or "").strip()
+                    srcset = str(image.get("srcset") or image.get("data-srcset") or "").strip()
                     if srcset:
                         src = srcset.split(",")[-1].strip().split(" ")[0] or src
                     if not src:
@@ -2483,7 +2651,7 @@ class CampaignService:
                     absolute = urljoin(base_url.rstrip("/") + "/", src)
                     label = " ".join(str(image.get(key) or "") for key in ("alt", "class", "id", "title")).lower()
                     path = absolute.lower().split("?", 1)[0]
-                    if not any(path.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp")):
+                    if not any(path.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".svg")):
                         continue
                     if any(term in path for term in ("favicon", "apple-touch-icon", "site-icon", "32x32", "16x16")):
                         continue
@@ -2526,7 +2694,7 @@ class CampaignService:
                     candidates.append((score, absolute))
                 if candidates:
                     candidates.sort(key=lambda item: item[0], reverse=True)
-                    if candidates[0][0] > 0:
+                    if candidates[0][0] >= 50:
                         print(f"[LogoExtract] Found full-size brand image: {candidates[0][1][:120]}")
                         return candidates[0][1]
             except Exception as parse_error:
