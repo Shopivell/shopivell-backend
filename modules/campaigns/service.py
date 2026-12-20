@@ -1815,8 +1815,9 @@ class CampaignService:
         """Generate one art-directed image, review it once, then share it across ad copies.
 
         This keeps image spend low while the brand treatment is being validated. The
-        art-direction request includes the store URL and selected real product photos;
-        the exact logo is composited after generation."""
+        art-direction and image-generation requests receive the store URL, selected real
+        product photos, website screenshot, and official logo reference. The image model
+        places the logo once, while the reviewer checks its placement and duplication."""
         from concurrent.futures import ThreadPoolExecutor
         from modules.assets.service import AssetService, generate_image_bytes
 
