@@ -215,7 +215,7 @@ def rank_campaign_scene_photos(photos: List[str], limit: int = 7) -> List[str]:
     preferred = (
         "dsc", "img_", "image", "photo", "guard", "team", "staff", "uniform",
         "vehicle", "camera", "cctv", "alarm", "security", "fence", "home",
-        "business", "office", "equipment", "service", "hero", "banner",
+        "business", "office", "equipment", "service", "hero", "banner", "app", "mobile",
     )
     ranked: List[Tuple[int, int, str]] = []
     for index, url in enumerate(photos or []):
@@ -1534,6 +1534,23 @@ class CampaignService:
                 sd, store_id=store_id, source_url=campaign.source_url or ""
             )
         image_brand_contract = visual_brand_contract
+        # The campaign's live website scrape is the source of truth for this image.
+        # A stale saved Store theme must not override colours detected on this URL.
+        scraped_palette = [str(value).strip() for value in (sd.get("brand_colors") or [])
+                           if isinstance(value, str) and value.strip()]
+        scraped_primary = str(sd.get("brand_color") or "").strip()
+        if scraped_primary or scraped_palette:
+            palette_values = list(dict.fromkeys(([scraped_primary] if scraped_primary else []) + scraped_palette))
+            image_brand_contract = dict(visual_brand_contract)
+            image_brand_contract["palette"] = {
+                "primary": palette_values[0],
+                "secondary": palette_values[1:],
+                "all": palette_values,
+            }
+            image_brand_contract["color_theme"] = palette_values[0]
+            sd["visual_brand_contract"] = image_brand_contract
+            # JSON columns do not detect nested mutations consistently.
+            campaign.scraped_data = sd
         contract_assets = ((visual_brand_contract.get("imagery") or {}).get("real_reference_assets")
                            if isinstance(visual_brand_contract, dict) else []) or []
         site_photos = list(dict.fromkeys([str(url) for url in contract_assets + list(site_photos) if str(url)]))
@@ -1662,6 +1679,11 @@ class CampaignService:
                 "neutral colours; do not introduce an unrelated saturated colour as a large field. "
                 "Keep the top-left area clear for the exact logo overlay. "
                 + direction_prompt
+                + " If a person is using a visible phone or device, show a natural grip and "
+                "physically plausible orientation: their gaze and the screen direction should "
+                "match, with no twisted wrist or reversed screen. Any visible interface should "
+                "fit the actual business and locked brand palette, informed by the supplied live "
+                "website screenshot and real site photos; do not invent unrelated app branding. "
                 + " Final render instruction: make a new campaign creative, not a screenshot or "
                 "reproduction of any website reference. The official logo will be composited "
                 "after rendering, so do not draw any logo, badge, or business-name wordmark."
@@ -1684,9 +1706,32 @@ class CampaignService:
         if not (url.startswith("http") and not url.lower().endswith(".svg")):
             store_logo = str(getattr(getattr(campaign, "store", None), "logo_url", "") or "")
             url = store_logo if store_logo.startswith("http") and not store_logo.lower().endswith(".svg") else ""
-        if not url:
-            return None
-        return CampaignService._fetch_logo_url(url)
+        source_url = str(getattr(campaign, "source_url", "") or "")
+        logo_data = CampaignService._fetch_logo_url(url) if url else None
+        if logo_data:
+            try:
+                import io
+                from PIL import Image
+                with Image.open(io.BytesIO(logo_data)) as current_logo:
+                    is_tiny = max(current_logo.size) <= 64
+            except Exception:
+                is_tiny = False
+            if is_tiny and source_url:
+                high_res_url = CampaignService._extract_logo_url(source_url)
+                if high_res_url and high_res_url != url:
+                    higher_resolution = CampaignService._fetch_logo_url(high_res_url)
+                    if higher_resolution:
+                        logger.info("[CampaignService] Replaced tiny logo/favicon with full-size website logo")
+                        sd["logo_url"] = high_res_url
+                        campaign.scraped_data = sd
+                        logo_data = higher_resolution
+        elif source_url:
+            high_res_url = CampaignService._extract_logo_url(source_url)
+            logo_data = CampaignService._fetch_logo_url(high_res_url) if high_res_url else None
+            if logo_data:
+                sd["logo_url"] = high_res_url
+                campaign.scraped_data = sd
+        return logo_data
 
     def _review_and_revise_brand_image(self, image_data: bytes, campaign: Campaign,
                                        expected_context: str = "") -> Tuple[bytes, List[str]]:
@@ -1737,9 +1782,11 @@ class CampaignService:
             "Review the draft image for visual palette and subject fit. The exact official logo "
             "will be composited at the top-left after this review, so do not request a logo in "
             "the draft and do not count its absence as an issue. Check that the actual scene is "
-            "clearly relevant to this business and campaign. Reject unrelated product categories "
-            "(for example food, supplements, or cosmetics for a security company), invented "
-            "products, award badges, or a scene that contradicts the supplied references. Check "
+            "clearly relevant to this business and campaign. Reject unrelated product categories, "
+            "invented products, award badges, or a scene that contradicts the supplied references. Check "
+            "for physically plausible poses and device use: when a person is using a screen, "
+            "their gaze, hand grip, and screen orientation should agree naturally. Reject a "
+            "screen that faces away from its user or a visibly twisted grip. Check "
             "that all visible copy matches the supplied headline and supporting line; reject "
             "extra slogans or unrelated claims. Also reject an unrelated saturated hue dominating "
             "the image. Return JSON "
@@ -2406,15 +2453,84 @@ class CampaignService:
 
             logger.info(f"[CampaignService] Created {content_count} ad content entries for ad set '{ad_set.name}' ({len(copy_variations)} copies × {len(image_variations)} images)")
 
-    def _extract_logo_url(self, base_url: str, content: str = "") -> Optional[str]:
+    @staticmethod
+    def _extract_logo_url(base_url: str, content: str = "") -> Optional[str]:
         """Extract logo URL from website by fetching and parsing HTML."""
         import httpx
+        from urllib.parse import urljoin
 
         try:
             # Fetch the homepage HTML
             with httpx.Client(timeout=10.0, follow_redirects=True) as client:
                 response = client.get(base_url)
                 html = response.text
+
+            # Prefer the actual header/brand image over the favicon. A 32px favicon
+            # is technically a logo asset but becomes visibly blurred when composited
+            # onto a 1024px campaign creative.
+            try:
+                from bs4 import BeautifulSoup
+                soup = BeautifulSoup(html, "html.parser")
+                candidates = []
+                for image in soup.find_all("img"):
+                    src = (image.get("src") or image.get("data-src") or
+                           image.get("data-lazy-src") or "").strip()
+                    srcset = str(image.get("srcset") or "").strip()
+                    if srcset:
+                        src = srcset.split(",")[-1].strip().split(" ")[0] or src
+                    if not src:
+                        continue
+                    absolute = urljoin(base_url.rstrip("/") + "/", src)
+                    label = " ".join(str(image.get(key) or "") for key in ("alt", "class", "id", "title")).lower()
+                    path = absolute.lower().split("?", 1)[0]
+                    if not any(path.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp")):
+                        continue
+                    if any(term in path for term in ("favicon", "apple-touch-icon", "site-icon", "32x32", "16x16")):
+                        continue
+                    if "superbrand" in path:
+                        continue
+                    score = 0
+                    ancestor_text = " ".join(
+                        str(parent.get("class") or "") + " " + str(parent.get("id") or "") + " " +
+                        str(parent.get_text(" ", strip=True) or "")[:250]
+                        for parent in image.parents if getattr(parent, "name", "") in ("header", "nav", "section", "div")
+                    ).lower()
+                    header_context = any(term in ancestor_text for term in (
+                        "site-header", "header-logo", "site-branding", "custom-logo", "main-navigation",
+                        "elementor-widget-theme-site-logo", "elementor-widget-site-logo",
+                    )) or any(getattr(parent, "name", "") == "header" for parent in image.parents)
+                    if "logo" in label:
+                        score += 100
+                    if any(term in label + " " + ancestor_text for term in (
+                        "custom-logo", "site-logo", "site-branding", "theme-site-logo"
+                    )):
+                        score += 150
+                    if header_context:
+                        score += 180
+                    # Logos embedded in an awards/certifications section are not the
+                    # business identity, even when their filenames contain "logo".
+                    if any(term in ancestor_text for term in ("award", "certification", "supplier", "trusted with")):
+                        score -= 180
+                    if "logo" in path or "brand" in path:
+                        score += 55
+                    if "header" in label or "site-title" in label:
+                        score += 25
+                    if image.get("width"):
+                        try:
+                            if int(str(image.get("width")).replace("px", "")) <= 64:
+                                score -= 100
+                        except (TypeError, ValueError):
+                            pass
+                    if "wp-content" in path:
+                        score += 5
+                    candidates.append((score, absolute))
+                if candidates:
+                    candidates.sort(key=lambda item: item[0], reverse=True)
+                    if candidates[0][0] > 0:
+                        print(f"[LogoExtract] Found full-size brand image: {candidates[0][1][:120]}")
+                        return candidates[0][1]
+            except Exception as parse_error:
+                print(f"[LogoExtract] HTML image ranking skipped: {parse_error}")
 
             # Common logo patterns to search for (in order of priority)
             logo_patterns = [
