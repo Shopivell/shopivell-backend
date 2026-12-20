@@ -587,6 +587,16 @@ def _is_codex_rate_limit(exc: HTTPException) -> bool:
     )
 
 
+def _is_gateway_internal_error(exc: HTTPException) -> bool:
+    """Allow image direction to use the direct provider when OpenClaw itself 500s."""
+    detail = str(exc.detail or "").lower()
+    return exc.status_code == 502 and (
+        "internal error" in detail
+        or 'type":"api_error' in detail
+        or "type': 'api_error" in detail
+    )
+
+
 def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
                              images: Optional[List[str]] = None,
                              store_id: str = "") -> Any:
@@ -601,7 +611,7 @@ def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
     if not openai_key and not openrouter_key:
         raise HTTPException(
             status_code=503,
-            detail="OpenClaw ads-image hit its Codex usage limit, and no direct OpenAI or OpenRouter key is configured.",
+            detail="OpenClaw ads-image is unavailable, and no direct OpenAI or OpenRouter key is configured for fallback.",
         )
 
     content: Any = [{"type": "text", "text": user_text}]
@@ -669,7 +679,7 @@ def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
             )
         except Exception as meter_exc:
             logger.warning("[OpenClaw][image] fallback usage tracking failed: %s", meter_exc)
-        logger.warning("[OpenClaw][image] Codex limit reached; art direction used configured direct model fallback")
+        logger.warning("[OpenClaw][image] gateway unavailable; art direction used configured direct model fallback")
         return gateway._parse_json(text, "image", expect)
     except HTTPException:
         raise
@@ -677,7 +687,7 @@ def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
         logger.exception("[OpenClaw][image] direct model fallback failed")
         raise HTTPException(
             status_code=502,
-            detail=f"OpenClaw ads-image reached its Codex usage limit; configured model fallback failed ({type(fallback_exc).__name__}).",
+            detail=f"OpenClaw ads-image is unavailable; configured direct model fallback failed ({type(fallback_exc).__name__}).",
         ) from fallback_exc
 
 
@@ -691,7 +701,7 @@ async def _ask_image_json(session_key: str, system_prompt: str, user_text: str,
             expect=expect, timeout=timeout, images=images, store_id=store_id,
         )
     except HTTPException as exc:
-        if not _is_codex_rate_limit(exc):
+        if not (_is_codex_rate_limit(exc) or _is_gateway_internal_error(exc)):
             raise
         import asyncio
         return await asyncio.to_thread(
@@ -708,7 +718,7 @@ def _ask_image_json_sync(system_prompt: str, user_text: str, expect: str,
             expect=expect, timeout=timeout, images=images, store_id=store_id,
         )
     except HTTPException as exc:
-        if not _is_codex_rate_limit(exc):
+        if not (_is_codex_rate_limit(exc) or _is_gateway_internal_error(exc)):
             raise
         return _direct_image_agent_json(system_prompt, user_text, expect, images, store_id)
 
