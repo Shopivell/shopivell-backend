@@ -1572,15 +1572,28 @@ class CampaignService:
             references = list(direction["photo_urls"])
             if screenshot and direction["use_screenshot"]:
                 references.append(screenshot)
+            support_text = str(content.description or "").strip()
+            if not support_text:
+                support_text = str(variation.get("primary_text") or "").strip()[:120]
+            copy_instruction = (
+                f'Use this exact headline as the main on-image copy: "{content.headline}".'
+                if content.headline else ""
+            )
+            if support_text:
+                copy_instruction += f' Use this exact supporting line: "{support_text}".'
             prompt = (
                 "LOCKED VISUAL BRAND CONTRACT — follow every populated value exactly and keep it "
                 f"identical across this campaign: {locked_contract}. "
-                "Create a clean image with no text, letters, numbers, labels, logos, wordmarks, "
-                "or watermark anywhere. The ad copy and exact official store logo are added by "
-                "the application after generation. Do not try to write the business name. "
+                "Create a finished square social ad creative. Let the campaign image agent's "
+                "visual direction guide scene, layout, typography, and emotional tone. "
+                "Use the following exact copy in the artwork: "
+                + copy_instruction
+                + ". Render only the supplied copy, exactly and legibly; do not invent extra claims, "
+                "brand names, labels, or product specifications. Do not draw or imitate the logo: "
+                "the application composites the store's exact official logo after generation. "
                 "Use the primary brand colour as a clear accent with compatible secondary and "
                 "neutral colours; do not introduce an unrelated saturated colour as a large field. "
-                "Keep the top-left area visually quiet and clear. "
+                "Keep the top-left area visually quiet and clear for the exact logo overlay. "
                 + direction["prompt"]
             )
             jobs.append((content, prompt, references))
