@@ -1485,7 +1485,6 @@ class CampaignService:
         # The store's Brand DNA aesthetic steers every image (palette mood, imagery style).
         dna = profile.get("brand_dna") if isinstance(profile.get("brand_dna"), dict) else None
         aesthetic = str((dna.get("voice_and_style") or {}).get("aesthetic_style") or "").strip()[:300] if dna else ""
-        screenshot = sd.get("screenshot_url")
         site_photos = sd.get("site_photos") or []
         from utils.brand import logo_brand_color
         store_logo = str(getattr(getattr(campaign, "store", None), "logo_url", "") or "")
@@ -1496,6 +1495,15 @@ class CampaignService:
             visual_brand_contract = self._build_campaign_visual_contract(
                 sd, store_id=store_id, source_url=campaign.source_url or ""
             )
+        # The official logo is composited after generation. Keep its URL and logo
+        # placement out of model input to prevent the model drawing a second wordmark.
+        image_brand_contract = dict(visual_brand_contract)
+        image_brand_contract.pop("logo", None)
+        if isinstance(image_brand_contract.get("consistency_rules"), list):
+            image_brand_contract["consistency_rules"] = [
+                rule for rule in image_brand_contract["consistency_rules"]
+                if "logo" not in str(rule).lower()
+            ]
         contract_assets = ((visual_brand_contract.get("imagery") or {}).get("real_reference_assets")
                            if isinstance(visual_brand_contract, dict) else []) or []
         site_photos = list(dict.fromkeys([str(url) for url in contract_assets + list(site_photos) if str(url)]))
@@ -1549,12 +1557,13 @@ class CampaignService:
                     "type": kind,
                     "location": place,
                     "products": products,
-                    "visual_brand_contract": visual_brand_contract,
+                    "visual_brand_contract": image_brand_contract,
+                    "website_url": campaign.source_url or "",
                 },
                 "campaign": {
                     "name": campaign.name,
                     "objective": variations[0].get("campaign_objective"),
-                    "has_website_screenshot": bool(screenshot),
+                    "has_website_screenshot": False,
                 },
             },
             variations,
@@ -1565,13 +1574,11 @@ class CampaignService:
 
         jobs: List[Tuple[Any, str, List[str]]] = []
         locked_contract = json.dumps(
-            visual_brand_contract, ensure_ascii=False, sort_keys=True, default=str
+            image_brand_contract, ensure_ascii=False, sort_keys=True, default=str
         )[:6000]
         for content, variation in zip(contents, variations):
             direction = directions[variation["index"]]
             references = list(direction["photo_urls"])
-            if screenshot and direction["use_screenshot"]:
-                references.append(screenshot)
             support_text = str(content.description or "").strip()
             if not support_text:
                 support_text = str(variation.get("primary_text") or "").strip()[:120]
@@ -1595,6 +1602,8 @@ class CampaignService:
                 "neutral colours; do not introduce an unrelated saturated colour as a large field. "
                 "Keep the top-left area visually quiet and clear for the exact logo overlay. "
                 + direction["prompt"]
+                + " Final restriction: do not spell or draw the business name or any logo anywhere; "
+                + "leave the top-left logo area blank because the exact official logo is added afterward."
             )
             jobs.append((content, prompt, references))
         return jobs
@@ -1808,7 +1817,8 @@ class CampaignService:
         from concurrent.futures import ThreadPoolExecutor
         from modules.assets.service import AssetService, generate_image_bytes
 
-        jobs = all_jobs = self._ad_image_jobs(campaign)
+        all_jobs = self._ad_image_jobs(campaign)
+        jobs = all_jobs[:1]
         limit = int(os.getenv("AD_IMAGES_PER_CAMPAIGN", "0"))
         if limit > 0:
             jobs = jobs[:limit]
