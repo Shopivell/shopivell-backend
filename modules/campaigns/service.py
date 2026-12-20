@@ -1620,7 +1620,6 @@ class CampaignService:
 
         import base64
         import io
-        from modules.assets.service import generate_image_bytes
         from PIL import Image
 
         def as_png_data_url(data: bytes, max_size: int = 1200) -> str:
@@ -1664,21 +1663,17 @@ class CampaignService:
         )
 
         current = image_data
-        # Review once, make one targeted revision when needed, then keep the
-        # best available image. Re-running the whole background job after a
-        # subjective/incorrect brand rejection caused several-minute loops and
-        # could discard otherwise usable generated art.
-        for review_round in range(2):
-            draft_url = as_png_data_url(current)
-            image_parts[0] = {"type": "image_url", "image_url": {"url": draft_url}}
+        # One short review keeps the brand check useful without repeatedly
+        # spending tokens or delaying every generated campaign image.
+        try:
             response = self.openai.chat.completions.create(
                 model=os.getenv("AD_IMAGE_REVIEW_MODEL", "gpt-4o-mini"),
                 messages=[
-                    {"role": "system", "content": "You are a strict visual brand quality reviewer. Inspect the image itself, not just its prompt."},
+                    {"role": "system", "content": "Review this campaign image against the brand contract. Be concise and return JSON."},
                     {"role": "user", "content": [{"type": "text", "text": review_instructions}, *image_parts]},
                 ],
                 temperature=0,
-                max_tokens=500,
+                max_tokens=300,
                 response_format={"type": "json_object"},
                 timeout=45,
                 max_retries=0,
@@ -1690,44 +1685,16 @@ class CampaignService:
                 completion=review_text, metadata={"provider": "openai", "purpose": "brand_review"},
             )
             review = json.loads(review_text)
-            if review.get("approved") is True:
-                logger.info("[CampaignService] Brand image review approved for %s on pass %s",
-                            campaign.id, review_round + 1)
-                return current
-            issues = review.get("issues") or ["brand consistency review requested a revision"]
-            instructions = str(review.get("revision_instructions") or "; ".join(map(str, issues)))[:1200]
-            if review_round == 1:
+            if review.get("approved") is not True:
                 logger.warning(
-                    "[CampaignService] Keeping revised image after final brand review for %s: %s",
-                    campaign.id, "; ".join(map(str, issues))[:300],
+                    "[CampaignService] Keeping generated image after brand review for %s: %s",
+                    campaign.id,
+                    "; ".join(map(str, review.get("issues") or []))[:300],
                 )
-                return current
-
-            edit_prompt = (
-                "Revise the first supplied campaign image according to this visual review: "
-                f"{instructions}. Preserve the useful scene, products, composition, and ordinary "
-                f"ad copy. Remove any standalone, faint, or duplicate logo-like wordmark for "
-                f"'{brand_name}', but a single correctly spelled mention in ordinary ad copy may "
-                "remain. Do not replace it with a different business name. Use the primary brand "
-                f"colour {primary or 'from the supplied brand palette'} as a clear accent "
-                f"and secondary colours {json.dumps(secondary, ensure_ascii=False)} as supporting "
-                "colours. If an unrelated saturated hue dominates, replace its large background "
-                "area with a neutral or colour from the supplied palette; do not make the whole "
-                "background the primary colour. The second image, "
-                "when supplied, is the official logo for reference only: do not redraw or paste it; "
-                "the application will composite the exact logo once after review. Do not add new "
-                "brand text, logo marks, or watermarks."
-            )
-            references = [draft_url]
-            if logo_url:
-                references.append(logo_url)
-            revised, error = generate_image_bytes(
-                edit_prompt, references, require_reference=True
-            )
-            if error or not revised:
-                raise RuntimeError(f"Brand image revision failed: {error or 'no revised image returned'}")
-            current = revised
-
+        except Exception as review_error:
+            # Review is quality guidance; image generation must not be discarded
+            # or retried because the reviewer is unavailable or uncertain.
+            logger.warning("[CampaignService] Brand review skipped for %s: %s", campaign.id, review_error)
         return current
 
     @staticmethod
