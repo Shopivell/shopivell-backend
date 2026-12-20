@@ -1636,7 +1636,7 @@ class CampaignService:
         return CampaignService._fetch_logo_url(url)
 
     def _review_and_revise_brand_image(self, image_data: bytes, campaign: Campaign,
-                                       logo_data: Optional[bytes]) -> bytes:
+                                       logo_data: Optional[bytes]) -> Tuple[bytes, List[str]]:
         """Have a vision model check campaign artwork against its brand contract.
 
         If the draft invents or duplicates the business wordmark, or drifts from
@@ -1706,16 +1706,18 @@ class CampaignService:
             )
             review = json.loads(review_text)
             if review.get("approved") is not True:
+                issues = [str(issue)[:240] for issue in (review.get("issues") or [])][:5]
                 logger.warning(
                     "[CampaignService] Keeping generated image after brand review for %s: %s",
                     campaign.id,
-                    "; ".join(map(str, review.get("issues") or []))[:300],
+                    "; ".join(issues)[:300],
                 )
+                return current, issues
         except Exception as review_error:
             # Review is quality guidance; image generation must not be discarded
             # or retried because the reviewer is unavailable or uncertain.
             logger.warning("[CampaignService] Brand review skipped for %s: %s", campaign.id, review_error)
-        return current
+        return current, []
 
     @staticmethod
     def _fetch_logo_url(url: str) -> Optional[bytes]:
@@ -1849,7 +1851,30 @@ class CampaignService:
             if error or not image_data:
                 logger.warning(f"[CampaignService] Ad image failed for '{content.headline}': {error}")
                 continue
-            image_data = self._review_and_revise_brand_image(image_data, campaign, logo_data)
+            image_data, review_issues = self._review_and_revise_brand_image(
+                image_data, campaign, logo_data
+            )
+            if review_issues:
+                correction_prompt = (
+                    "Edit the attached campaign image to fix the reviewer findings while "
+                    "preserving the scene, products, campaign copy, colours, and composition. "
+                    "Use the attached official logo reference exactly once, placed clearly at "
+                    "the top-left. Remove any extra, repeated, shadow, or misplaced logo and "
+                    "any standalone business-name wordmark. Reviewer findings: "
+                    + "; ".join(review_issues)
+                )
+                corrected_image, correction_error = generate_image_bytes(correction_prompt, _refs)
+                if corrected_image:
+                    image_data = corrected_image
+                    logger.info(
+                        "[CampaignService] Applied one brand-review correction for campaign %s",
+                        campaign.id,
+                    )
+                else:
+                    logger.warning(
+                        "[CampaignService] Brand-review correction failed for campaign %s: %s",
+                        campaign.id, correction_error,
+                    )
             asset, error = assets.save_generated_image(
                 campaign.store_id, image_data, content.headline or business,
                 description=content.primary_text, call_to_action=content.call_to_action, campaign_id=campaign.id,
