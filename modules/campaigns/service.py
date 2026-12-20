@@ -1497,7 +1497,6 @@ class CampaignService:
         # placement out of model input to prevent the model drawing a second wordmark.
         image_brand_contract = dict(visual_brand_contract)
         image_brand_contract.pop("logo", None)
-        image_brand_contract.pop("brand_name", None)
         if isinstance(image_brand_contract.get("consistency_rules"), list):
             image_brand_contract["consistency_rules"] = [
                 rule for rule in image_brand_contract["consistency_rules"]
@@ -1552,6 +1551,7 @@ class CampaignService:
         directions = art_direct_image_set_sync(
             {
                 "business": {
+                    "name": business,
                     "type": kind,
                     "location": place,
                     "products": products,
