@@ -1655,11 +1655,13 @@ class CampaignService:
 
         review_instructions = (
             "Review the generated image for visual palette and scene fit against the brand "
-            "contract. The application adds the store's exact logo and ad copy after this "
+            "contract. The image model renders the supplied ad copy, and the application "
+            "adds the store's exact logo after this "
             "review. Assess only whether the main colors fit the palette and the scene is "
             "relevant to the business. Never reject for spelling, pseudo-text, labels, or an "
-            "AI-drawn logo; those are removed from the creative by the no-text generation "
-            "instruction and must not trigger another generation attempt. Reject only if an "
+            "AI-drawn logo; the application covers the logo area with an opaque plate and "
+            "places the store's exact logo after review, so do not request another generation "
+            "attempt for logo artifacts. Reject only if an "
             "unrelated saturated hue dominates or the scene is clearly unrelated. Return JSON "
             'only with keys "approved" (boolean), "issues" (short array).\n'
             f"Brand contract: {json.dumps(contract, ensure_ascii=False, default=str)[:3500]}\n"
@@ -1785,7 +1787,7 @@ class CampaignService:
                 x1, y1 = x2 - logo.width - 2 * pad, y2 - logo.height - 2 * pad
             plate = Image.new("RGBA", image.size, (0, 0, 0, 0))
             ImageDraw.Draw(plate).rounded_rectangle(
-                (x1, y1, x2, y2), radius=pad, fill=(255, 255, 255, 235))
+                (x1, y1, x2, y2), radius=pad, fill=(255, 255, 255, 255))
             image = Image.alpha_composite(image, plate)
             image.alpha_composite(logo, (x1 + pad, y1 + pad))
             out = io.BytesIO()
@@ -1834,6 +1836,9 @@ class CampaignService:
                 logger.warning(f"[CampaignService] Ad image failed for '{content.headline}': {error}")
                 continue
             image_data = self._review_and_revise_brand_image(image_data, campaign, logo_data)
+            # The image model may still echo a logo from website references. Use an
+            # opaque backing plate so no generated wordmark can show through beneath
+            # the exact store asset.
             image_data = self._overlay_logo(image_data, logo_data, position="top-left")
             asset, error = assets.save_generated_image(
                 campaign.store_id, image_data, content.headline or business,
