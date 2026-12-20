@@ -1567,7 +1567,6 @@ class CampaignService:
         locked_contract = json.dumps(
             visual_brand_contract, ensure_ascii=False, sort_keys=True, default=str
         )[:6000]
-        contract_brand_name = str(visual_brand_contract.get("brand_name") or business)
         for content, variation in zip(contents, variations):
             direction = directions[variation["index"]]
             references = list(direction["photo_urls"])
@@ -1576,10 +1575,9 @@ class CampaignService:
             prompt = (
                 "LOCKED VISUAL BRAND CONTRACT — follow every populated value exactly and keep it "
                 f"identical across this campaign: {locked_contract}. "
-                "Do not draw, typeset, imitate, recolour, or invent the business logo, wordmark, "
-                "or watermark. The exact official logo will be composited once after generation. "
-                f"The exact business name is {contract_brand_name!r}; if used in ordinary ad copy, "
-                "spell it exactly and use it at most once, never as a separate logo-like wordmark. "
+                "Create a clean image with no text, letters, numbers, labels, logos, wordmarks, "
+                "or watermark anywhere. The ad copy and exact official store logo are added by "
+                "the application after generation. Do not try to write the business name. "
                 "Use the primary brand colour as a clear accent with compatible secondary and "
                 "neutral colours; do not introduce an unrelated saturated colour as a large field. "
                 "Keep the top-left area visually quiet and clear. "
@@ -1634,7 +1632,6 @@ class CampaignService:
         palette = contract.get("palette") if isinstance(contract.get("palette"), dict) else {}
         primary = palette.get("primary") or ""
         secondary = palette.get("secondary") or []
-        brand_name = contract.get("brand_name") or campaign.name or "the business"
         draft_url = as_png_data_url(image_data)
         logo_url = as_png_data_url(logo_data, 640) if logo_data else None
         image_parts = [
@@ -1644,21 +1641,15 @@ class CampaignService:
             image_parts.append({"type": "image_url", "image_url": {"url": logo_url}})
 
         review_instructions = (
-            "Review the first image as a campaign creative against the supplied official logo "
-            "(second image, when present) and visual brand contract. The exact logo will be "
-            "composited once by the application after review, so the draft itself must not "
-            "contain a business logo, wordmark, watermark, or separate logo-like use of the "
-            "business name. A single correctly spelled mention in ordinary ad copy is allowed. "
-            "Preserve ordinary ad copy, products, and layout. The primary brand colour should "
-            "be a clear accent, not necessarily the full background; compatible black, white, "
-            "grey, and other supplied palette colours may support it. Reject if the primary is "
-            "absent, the name is misspelled/repeated, or an unrelated saturated hue dominates. Do not flag "
-            "manufacturer names printed on real products. Return JSON only with keys "
-            '"approved" (boolean), "issues" (short array), and "revision_instructions" '
-            "(a specific image-edit instruction; empty when approved). Approve only when the "
-            "brand palette is coherent and the store name/logo is not duplicated or fabricated.\n"
+            "Review the generated image for visual palette and scene fit against the brand "
+            "contract. The application adds the store's exact logo and ad copy after this "
+            "review. Assess only whether the main colors fit the palette and the scene is "
+            "relevant to the business. Never reject for spelling, pseudo-text, labels, or an "
+            "AI-drawn logo; those are removed from the creative by the no-text generation "
+            "instruction and must not trigger another generation attempt. Reject only if an "
+            "unrelated saturated hue dominates or the scene is clearly unrelated. Return JSON "
+            'only with keys "approved" (boolean), "issues" (short array).\n'
             f"Brand contract: {json.dumps(contract, ensure_ascii=False, default=str)[:3500]}\n"
-            f"Exact business name for spelling and duplicate-wordmark checks: {brand_name}.\n"
             f"Primary colour: {primary}; secondary colours: {json.dumps(secondary, ensure_ascii=False)}."
         )
 
