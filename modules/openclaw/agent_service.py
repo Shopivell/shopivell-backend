@@ -673,9 +673,9 @@ def _direct_image_agent_json(system_prompt: str, user_text: str, expect: str,
                 "total_tokens": getattr(usage, "total_tokens", 0),
             }
             track_provider_usage(
-                model=usage_model, usage=usage_dict, agent_name="openclaw:ads-image-fallback",
+                model=usage_model, usage=usage_dict, agent_name="openclaw:ads-image-direct",
                 store_id=store_id or None, prompt_text=f"{system_prompt}\n{user_text}",
-                completion_text=text, request_metadata={"provider": provider, "fallback": True},
+                completion_text=text, request_metadata={"provider": provider, "direct_image_agent": True},
             )
         except Exception as meter_exc:
             logger.warning("[OpenClaw][image] fallback usage tracking failed: %s", meter_exc)
@@ -695,6 +695,16 @@ async def _ask_image_json(session_key: str, system_prompt: str, user_text: str,
                           expect: str, timeout: float,
                           images: Optional[List[str]] = None,
                           store_id: str = "") -> Any:
+    # Prefer the configured OpenAI key for image direction. OpenClaw remains a
+    # fallback so a gateway outage does not block campaign creation.
+    if (os.getenv("OPENAI_API_KEY") or "").strip():
+        import asyncio
+        try:
+            return await asyncio.to_thread(
+                _direct_image_agent_json, system_prompt, user_text, expect, images, store_id
+            )
+        except HTTPException as direct_exc:
+            logger.warning("[OpenClaw][image] OpenAI-first direction failed; trying gateway: %s", direct_exc.detail)
     try:
         return await gateway.ask_json(
             "image", session_key, system_prompt, user_text,
@@ -712,6 +722,13 @@ async def _ask_image_json(session_key: str, system_prompt: str, user_text: str,
 def _ask_image_json_sync(system_prompt: str, user_text: str, expect: str,
                          timeout: float, images: Optional[List[str]] = None,
                          store_id: str = "") -> Any:
+    # Keep the synchronous asset/campaign path consistent with the async path:
+    # OpenAI first, then OpenClaw, then the configured fallback provider.
+    if (os.getenv("OPENAI_API_KEY") or "").strip():
+        try:
+            return _direct_image_agent_json(system_prompt, user_text, expect, images, store_id)
+        except HTTPException as direct_exc:
+            logger.warning("[OpenClaw][image] OpenAI-first direction failed; trying gateway: %s", direct_exc.detail)
     try:
         return gateway.ask_json_sync(
             "image", _session_key("image", store_id), system_prompt, user_text,
