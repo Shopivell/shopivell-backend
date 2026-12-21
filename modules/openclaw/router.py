@@ -1924,6 +1924,7 @@ async def get_connected_accounts(
 async def get_campaigns(
     store_id: str,
     status: Optional[str] = None,
+    days: int = Query(90, ge=1, le=730, description="Inclusive live metrics window in days"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -1937,16 +1938,26 @@ async def get_campaigns(
     so this resolves the account directly instead of going through it."""
     store = db.query(Store).filter(Store.id == store_id).first()
     if not store or not store.zernio_profile_id:
-        return {"campaigns": [], "total_count": 0}
+        return {"campaigns": [], "total_count": 0, "source": "Zernio", "period_days": days,
+                "metrics_status": "not_connected",
+                "message": "This store has no connected Zernio advertising profile."}
 
     accts_res = await _zernio("GET", "/accounts", params={"profileId": store.zernio_profile_id})
     accounts = accts_res.get("accounts") or []
     meta_account = next((a for a in accounts if a.get("platform") in ("facebook", "metaads")), None)
     if not meta_account:
-        return {"campaigns": [], "total_count": 0}
+        return {"campaigns": [], "total_count": 0, "source": "Zernio", "period_days": days,
+                "metrics_status": "no_meta_account",
+                "message": "The store has no connected Meta advertising account in Zernio."}
     account_id = meta_account.get("_id") or meta_account.get("id")
 
-    tree = await _zernio("GET", "/ads/tree", params={"accountId": account_id})
+    end_date = datetime.utcnow().date()
+    start_date = end_date - timedelta(days=days - 1)
+    tree = await _zernio("GET", "/ads/tree", params={
+        "accountId": account_id,
+        "fromDate": start_date.isoformat(),
+        "toDate": end_date.isoformat(),
+    })
 
     # Zernio's tree has no ad set start/end, so the schedule is the one we saved when
     # publishing (UrlCampaign.start_date/end_date), matched on the Meta campaign id.
@@ -2004,6 +2015,10 @@ async def get_campaigns(
                         end_iso = dates[1].isoformat() if dates[1] else None
                     break
         metrics_list = [a.get("metrics") or {} for a in ad_sets]
+        metrics_available = any(
+            isinstance(metric, dict) and any(key in metric for key in ("spend", "impressions", "clicks"))
+            for metric in metrics_list
+        )
         first_budget = (ad_sets[0].get("budget") or ad_sets[0].get("adSetBudget") or {}) if ad_sets else {}
         c_status = str(c.get("status") or "").upper()
 
@@ -2075,6 +2090,7 @@ async def get_campaigns(
             "spend": sum(m.get("spend", 0) for m in metrics_list),
             "impressions": sum(m.get("impressions", 0) for m in metrics_list),
             "clicks": sum(m.get("clicks", 0) for m in metrics_list),
+            "metrics_status": "available" if metrics_available else "unavailable",
             # Click-to-WhatsApp: how many people actually sent a first message, as
             # opposed to just clicking the ad (a click doesn't guarantee they hit
             # send once WhatsApp opened) - Meta's own attributed conversion event.
@@ -2088,7 +2104,20 @@ async def get_campaigns(
 
     if status and status != "all":
         campaigns = [c for c in campaigns if c["status"] == status.upper()]
-    return {"campaigns": campaigns, "total_count": len(campaigns)}
+    metrics_status = "available" if any(c["metrics_status"] == "available" for c in campaigns) else "no_metrics"
+    return {
+        "campaigns": campaigns,
+        "total_count": len(campaigns),
+        "source": "Zernio live Meta campaign data",
+        "period_days": days,
+        "from_date": start_date.isoformat(),
+        "to_date": end_date.isoformat(),
+        "metrics_status": metrics_status if campaigns else "no_campaigns",
+        "message": ("Live campaign metrics returned for the selected period."
+                    if metrics_status == "available" else
+                    "Zernio returned campaigns but no performance metrics for the selected period."
+                    if campaigns else "Zernio returned no published campaigns for this store."),
+    }
 
 
 @router.get("/campaigns/{campaign_id}/insights")

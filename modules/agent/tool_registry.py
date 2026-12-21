@@ -155,6 +155,11 @@ TOOLS: List[Tool] = [
        "{store_id?, campaign_id?, campaign_name?, days?: 1-365}. Use this for analytics questions; "
        "it reports stored metrics and clearly says when none have synced yet.",
        path="/url-campaigns/store/{store_id}"),
+    _t("store_campaign_insights", "campaigns", "Live campaign performance from the store's connected Zernio/Meta ad account. "
+       "Returns published platform campaigns and their spend, impressions, clicks, and messaging results for the "
+       "requested period; it does not return internal draft campaign records. {store_id?, days?: 1-730}. Use this "
+       "for campaign analytics and clearly distinguish unavailable metrics from zero.",
+       path="/openclaw/stores/{store_id}/campaigns", root="/v1"),
     _t("ad_settings", "campaigns", "A store's ad settings (budget limits, targeting). {store_id?}",
        path="/openclaw/stores/{store_id}/ad-settings", root="/v1"),
     _t("update_ad_settings", "campaigns", "Change ad settings. {store_id?, settings fields}", "PATCH",
