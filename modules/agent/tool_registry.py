@@ -78,6 +78,8 @@ STORE_FIELDS = ("store_name, business_type, store_phone, store_email, store_link
 TOOLS: List[Tool] = [
     # ---------------- stores ----------------
     _t("get_store", "stores", "Full details of one store. {store_id?}", path="/stores/{store_id}"),
+    _t("show_store_logo", "stores", "Show a store's actual logo inline in the chat, without returning a URL. "
+       "Use when the user asks to see, show, or view a store logo. {store_id?}", path="/stores/{store_id}"),
     _t("create_store", "stores", "Create a new store. {store_name, store_phone, business_type?, store_link?, store_email?, store_city?, "
        "store_country?, currency?}. The owner is the signed-in user.", "POST", "/stores/",
        title="Create store"),

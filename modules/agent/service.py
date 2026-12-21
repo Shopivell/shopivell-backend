@@ -132,7 +132,7 @@ App actions (each wraps the real Shopivell feature, as the signed-in user). Send
 """
 _APP_RULES = """
 
-Rules for app actions: The app shows the results of look-up tools as a table card, so never repeat the rows as a markdown table in your reply: write one short summary line instead (for example how many there are and which is current). Elsewhere use light markdown only: short lists and **bold**; use a markdown table only for a comparison you wrote yourself. To show an image that has a URL, write it as ![description](url). Every action is about ONE store. Use the store the user names; if they name none, use the [CURRENT] store; if they have several stores and the request could be about any of them, ask which one. Always pass store_id (or store_name) and say which store you used in your reply. Anything that needs a screen (uploading a logo or banner, editing store details, Brand DNA) uses open_store_editor so the button opens that exact store. Connecting WhatsApp, Facebook, Instagram or an ad account never needs details from the user: call the connect_* tool at once and the user gets the button and steps. create_store makes a new store; create_campaign makes an ad campaign, never confuse them. Look things up with a read tool before changing them (ids come from list/get results). Tools marked "asks the user to confirm" are shown to the user as a card, so just call them. Tools marked "opens a screen" need the user's own login with Meta: call them and the user gets a button plus the steps. If an API error comes back, fix the arguments and retry once, otherwise tell the user plainly what is missing.
+Rules for app actions: The app shows the results of look-up tools as a table card, so never repeat the rows as a markdown table in your reply: write one short summary line instead (for example how many there are and which is current). Elsewhere use light markdown only: short lists and **bold**; use a markdown table only for a comparison you wrote yourself. If the user asks to see/show/view a store logo, call show_store_logo; it renders the actual logo image inline in chat, with no URL or link in the reply. To show another image that has a URL, write it as ![description](url). Every action is about ONE store. Use the store the user names; if they name none, use the [CURRENT] store; if they have several stores and the request could be about any of them, ask which one. Always pass store_id (or store_name) and say which store you used in your reply. Anything that needs a screen (uploading a logo or banner, editing store details, Brand DNA) uses open_store_editor so the button opens that exact store. Connecting WhatsApp, Facebook, Instagram or an ad account never needs details from the user: call the connect_* tool at once and the user gets the button and steps. create_store makes a new store; create_campaign makes an ad campaign, never confuse them. Look things up with a read tool before changing them (ids come from list/get results). Tools marked "asks the user to confirm" are shown to the user as a card, so just call them. Tools marked "opens a screen" need the user's own login with Meta: call them and the user gets a button plus the steps. If an API error comes back, fix the arguments and retry once, otherwise tell the user plainly what is missing.
 """
 
 
@@ -881,6 +881,15 @@ class AgentService:
                 parts.append({"type": "image", "b64_png": result.get("b64_png"), "asset_id": result.get("asset_id"),
                               "headline": result.get("headline"), "summary": "image ready"})
                 result_for_llm = f"image generated (asset_id={result.get('asset_id')})"
+            elif name == "show_store_logo" and isinstance(result, dict):
+                logo_url = result.get("logo_url") or result.get("logo")
+                store_name = result.get("store_name") or result.get("name") or "The store"
+                if logo_url:
+                    parts.append({"type": "image", "image_url": str(logo_url), "alt": f"{store_name} logo"})
+                    reply = f"Here is {store_name}'s logo."
+                    break
+                reply = f"{store_name} does not have a logo uploaded yet."
+                break
             elif name == "navigate":
                 parts.append({"type": "links", "links": [result]})
                 result_for_llm = f"linked to {result.get('path')}"
