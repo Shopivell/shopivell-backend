@@ -268,6 +268,12 @@ class AgentService:
                         out[key] = val
                 except Exception:
                     pass
+        if "tool" in out and "reply" not in out:
+            tool_object = re.search(r'\{\s*"tool"\s*:', content)
+            if tool_object:
+                prefix = content[:tool_object.start()].strip()
+                if prefix:
+                    out["reply"] = prefix
         m = re.search(r'"need_more_info"\s*:\s*', content)
         if m:
             try:
@@ -925,6 +931,12 @@ def _data_part(name: str, result: Any) -> Optional[Dict[str, Any]]:
         rows = [r for r in result if isinstance(r, dict)][:8]
         if not rows:
             return {"type": "data", "title": title, "columns": [], "rows": [], "total": len(result)}
+        if name == "store_campaign_insights":
+            preferred = ["name", "status", "spend", "impressions", "clicks", "messages_started", "metrics_status"]
+            cols = [key for key in preferred if any(key in row and scalar(row.get(key)) for row in rows)]
+            return {"type": "data", "title": title, "columns": cols, "total": len(result),
+                    "rows": [["" if row.get(col) is None else str(row.get(col))[:80] for col in cols]
+                             for row in rows]}
         keys: List[str] = []
         for r in rows:                      # columns from every row, so one empty first row hides nothing
             for k in r.keys():
