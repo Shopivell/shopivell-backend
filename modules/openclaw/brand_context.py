@@ -107,6 +107,40 @@ def build_visual_brand_contract(context: Dict[str, Any]) -> Dict[str, Any]:
     return contract
 
 
+def enforce_visual_brand_prompt(prompt: str, contract: Optional[Dict[str, Any]]) -> str:
+    """Append a renderer-level palette lock from the store's saved brand contract.
+
+    The art director chooses the scene and composition. The image renderer gets this
+    second, structured instruction so it cannot replace the store's palette with a
+    generic category colour when translating that direction into pixels.
+    """
+    contract = contract if isinstance(contract, dict) else {}
+    palette = contract.get("palette") if isinstance(contract.get("palette"), dict) else {}
+    primary = str(palette.get("primary") or "").strip()
+    secondary = [str(value).strip() for value in (palette.get("secondary") or [])
+                 if str(value).strip()]
+    if not primary and not secondary:
+        return str(prompt or "")
+
+    lines = ["SAVED BRAND PALETTE LOCK (overrides any conflicting colour suggestion above):"]
+    if primary:
+        lines.append(
+            f"Primary brand colour: {primary}. Apply it to at least two high-visibility designed elements, "
+            "such as headline emphasis, a call-to-action, framing shapes, or icon accents."
+        )
+    if secondary:
+        lines.append("Secondary brand colours: " + ", ".join(secondary) + ". Use these as supporting accents.")
+    lines.extend([
+        "The finished design must visibly read as this saved palette in its typography and graphic elements. "
+        "Neutral white, charcoal, and grey may support it.",
+        "Do not use an unlisted saturated hue in designed backgrounds, panels, icons, gradients, "
+        "headline styling, or device interfaces. In particular, do not default to blue unless blue is listed above.",
+        "Keep photographic people, products, and environments naturally coloured; apply the saved palette to the ad design around them.",
+        "Keep the logo and all real product colours faithful to the supplied references.",
+    ])
+    return str(prompt or "").rstrip() + "\n\n" + "\n".join(lines)
+
+
 def build_brand_voice_contract(context: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize the saved Brand DNA into one voice used by every copy angle."""
     context = context or {}

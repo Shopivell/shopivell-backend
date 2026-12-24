@@ -527,7 +527,9 @@ class AgentService:
         references = []
         if store:
             from modules.openclaw.agent_service import art_direct_image_sync
-            from modules.openclaw.brand_context import load_brand_context
+            from modules.openclaw.brand_context import (build_visual_brand_contract,
+                                                        enforce_visual_brand_prompt,
+                                                        load_brand_context)
             brand = load_brand_context(str(store.id))
             if brand.get("logo_url"):
                 references.append({"url": brand["logo_url"], "kind": "the business's real logo"})
@@ -536,12 +538,13 @@ class AgentService:
             if brand.get("screenshot_url"):
                 references.append({"url": brand["screenshot_url"],
                                    "kind": "the business homepage and its visual system"})
+            visual_brand_contract = brand.get("visual_brand_contract") or build_visual_brand_contract(brand)
             direction = art_direct_image_sync(
                 {
                     "business": {
                         "name": brand.get("store_name"),
                         "type": brand.get("business_type"),
-                        "visual_brand_contract": brand.get("visual_brand_contract"),
+                        "visual_brand_contract": visual_brand_contract,
                     },
                     "creative_brief": prompt,
                     "headline": args.get("headline"),
@@ -552,7 +555,7 @@ class AgentService:
                 references,
                 store_id=str(store.id),
             )
-            full = direction["prompt"]
+            full = enforce_visual_brand_prompt(direction["prompt"], visual_brand_contract)
             ref_urls = direction.get("reference_urls") or [
                 references[i - 1]["url"] for i in direction["reference_indices"]
                 if 1 <= i <= len(references)

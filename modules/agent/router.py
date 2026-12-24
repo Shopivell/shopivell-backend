@@ -92,7 +92,11 @@ def generate_image(request: ImageGenerationRequest,
 
     references = [reference] if reference else []
     if request.store_id:
-        from modules.openclaw.brand_context import build_visual_brand_contract, load_brand_context
+        from modules.openclaw.brand_context import (
+            build_visual_brand_contract,
+            enforce_visual_brand_prompt,
+            load_brand_context,
+        )
         from modules.users.access import require_store_capability
 
         store = require_store_capability(db, current_user, request.store_id, "ads")
@@ -112,6 +116,7 @@ def generate_image(request: ImageGenerationRequest,
             f"Brand contract: {json.dumps(contract, ensure_ascii=False, default=str)[:6000]}. "
             f"User request: {prompt}"
         )
+        prompt = enforce_visual_brand_prompt(prompt, contract)
         for url in [*(brand.get("real_asset_urls") or []), brand.get("screenshot_url")]:
             if url and url not in references:
                 references.append(url)

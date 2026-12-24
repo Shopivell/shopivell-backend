@@ -418,7 +418,9 @@ class AssetService:
         not fall back to a generic marketing prompt."""
         from fastapi import HTTPException
         from modules.openclaw.agent_service import art_direct_image_sync
-        from modules.openclaw.brand_context import load_brand_context
+        from modules.openclaw.brand_context import (build_visual_brand_contract,
+                                                    enforce_visual_brand_prompt,
+                                                    load_brand_context)
 
         import os as _os
         if not openai_api_key and not _os.getenv("OPENROUTER_API_KEY", ""):
@@ -435,6 +437,7 @@ class AssetService:
             if brand.get("screenshot_url"):
                 references.append({"url": brand["screenshot_url"],
                                    "kind": "the homepage of the business's website"})
+            visual_brand_contract = brand.get("visual_brand_contract") or build_visual_brand_contract(brand)
 
             direction = art_direct_image_sync(
                 {
@@ -444,7 +447,7 @@ class AssetService:
                         "about": (brand.get("about") or "")[:600],
                         "products": brand.get("products"),
                         "country": brand.get("country"),
-                        "visual_brand_contract": brand.get("visual_brand_contract"),
+                        "visual_brand_contract": visual_brand_contract,
                         "owner_creative_direction": brand.get("owner_creative_prompt"),
                     },
                     "headline": headline,
@@ -462,7 +465,8 @@ class AssetService:
                 references[i - 1]["url"] for i in direction["reference_indices"]
                 if 1 <= i <= len(references)
             ]
-            image_data, error = generate_image_bytes(direction["prompt"], ref_urls or None)
+            render_prompt = enforce_visual_brand_prompt(direction["prompt"], visual_brand_contract)
+            image_data, error = generate_image_bytes(render_prompt, ref_urls or None)
             if error:
                 return None, error
 

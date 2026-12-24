@@ -1319,6 +1319,9 @@ async def _dispatch_ad_creator(action: str, d: dict) -> dict:
     if action == "generate_image":
         store_id = d.get("store_id")
         brand = _load_brand_context(store_id) if store_id else {}
+        from modules.openclaw.brand_context import (build_visual_brand_contract,
+                                                    enforce_visual_brand_prompt)
+        visual_brand_contract = brand.get("visual_brand_contract") or build_visual_brand_contract(brand)
         references = []
         if brand.get("logo_url"):
             references.append({"url": brand["logo_url"],
@@ -1345,7 +1348,7 @@ async def _dispatch_ad_creator(action: str, d: dict) -> dict:
                     "products": brand.get("products"),
                     "country": brand.get("country"),
                     "website": brand.get("link_url"),
-                    "visual_brand_contract": brand.get("visual_brand_contract"),
+                    "visual_brand_contract": visual_brand_contract,
                     "owner_creative_direction": brand.get("owner_creative_prompt"),
                 },
                 "product_name": _clean_ph(d.get("product_name")),
@@ -1358,7 +1361,7 @@ async def _dispatch_ad_creator(action: str, d: dict) -> dict:
             references,
             store_id=str(store_id or ""),
         )
-        prompt = direction["prompt"]
+        prompt = enforce_visual_brand_prompt(direction["prompt"], visual_brand_contract)
         # Only the references the agent actually asked for, so the model isn't
         # handed a photo the art direction never mentions.
         ref_urls = direction.get("reference_urls") or [

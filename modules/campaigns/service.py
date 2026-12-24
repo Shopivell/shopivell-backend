@@ -1621,6 +1621,7 @@ class CampaignService:
         real product photos. The resulting image is shared across the campaign's
         otherwise image-less copy variations."""
         from modules.openclaw.agent_service import art_direct_image_set_sync
+        from modules.openclaw.brand_context import enforce_visual_brand_prompt
 
         sd = campaign.scraped_data if isinstance(campaign.scraped_data, dict) else {}
         profile = (sd.get("market_research") or {}).get("profile") or {}
@@ -1815,6 +1816,7 @@ class CampaignService:
                 "reproduction of any website reference. The official logo will be composited "
                 "after rendering, so do not draw any logo, badge, or business-name wordmark."
             )
+            prompt = enforce_visual_brand_prompt(prompt, image_brand_contract)
             jobs.append((content, prompt, references))
         return jobs
 
@@ -2152,6 +2154,15 @@ class CampaignService:
                     "Reviewer findings: "
                     + "; ".join(review_issues)
                 )
+                sd = campaign.scraped_data if isinstance(campaign.scraped_data, dict) else {}
+                correction_contract = sd.get("visual_brand_contract")
+                if not isinstance(correction_contract, dict):
+                    correction_contract = self._build_campaign_visual_contract(
+                        sd,
+                        store_id=str(getattr(campaign, "store_id", "") or ""),
+                        source_url=campaign.source_url or "",
+                    )
+                correction_prompt = enforce_visual_brand_prompt(correction_prompt, correction_contract)
                 corrected_image, correction_error = generate_image_bytes(correction_prompt, _refs)
                 if corrected_image:
                     image_data = corrected_image
