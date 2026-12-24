@@ -5,7 +5,7 @@ The agent is a tool loop over the same LLM plumbing the pipeline already uses
 (OpenAI direct with OpenRouter fallback). Each turn the model receives the
 conversation plus a JSON tool catalogue; it answers with either a plain reply or
 a JSON tool call. Tools wrap real services:
-  - show_ad_variations -> modules.ad_angles.service.generate_ad_angles (full pipeline)
+  - show_ad_variations -> CampaignService campaign copy prompt (shared with campaign creation)
   - generate_image     -> modules.assets.service.generate_image_bytes
   - create_campaign    -> a draft UrlCampaign + one ad set (+ content rows if copy exists)
   - navigate           -> deep links into the app (marketing, stores, settings...)
@@ -444,16 +444,14 @@ class AgentService:
         return text, {}
 
     def _tool_show_ad_variations(self, args: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-        """Run the real pipeline: scrape -> structured -> research -> angles."""
-        from modules.market_research.service import MarketResearchService
-        from modules.ad_angles.service import generate_ad_angles, gather_site_text
+        """Generate copy through the same campaign prompt used by the campaign UI."""
+        from modules.campaigns.service import CampaignService
 
         store = self._resolve_store(args.get("store_id"))
         url = args.get("url") or (store.store_link if store else None)
         if not url:
             raise ValueError("need a store_id or url")
 
-        svc = MarketResearchService()
         try:
             r = requests.get(url if url.startswith("http") else f"https://{url}", timeout=30,
                              headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128"},
@@ -463,75 +461,62 @@ class AgentService:
             content = ""
             logger.warning("[Agent] scrape of %s failed: %s", url, e)
 
-        # Clean text for the prompt and the profile; the raw markup is still passed on for
-        # conversion-signal detection (pixel / checkout / form fingerprints).
-        clean_text = ""
-        try:
-            clean_text = gather_site_text(content, url)
-        except Exception as e:
-            logger.warning("[Agent] site text failed: %s", e)
+        if not content.strip():
+            raise ValueError("the website returned an empty page")
 
-        structured = {}
+        # Campaign creation calls CampaignService._generate_ad_content, which builds
+        # the shared campaign_prompt and invokes the configured campaign model. Reuse
+        # that exact path and evidence shape here so chat and the UI produce the same
+        # kind of copy. This also skips a separate competitor/keyword research round.
+        campaign_service = CampaignService(self.db)
+        campaign_service._active_store_id = getattr(store, "id", None)
+        evidence = {"content": content}
+        if store:
+            campaign_service._apply_store_profile(evidence, store.id)
         try:
-            import asyncio
-            structured = asyncio.run(svc._extract_structured_website_data(clean_text or content, url))
-        except Exception as e:
-            logger.warning("[Agent] extraction failed: %s", e)
-
-        profile = {
-            **structured,
-            "business_type": (structured.get("business_type") if isinstance(structured, dict) else None)
-            or (store.business_type if store else None) or "general business",
-            "company_name": (structured.get("company_name") if isinstance(structured, dict) else None)
-            or (store.store_name if store else None) or "This business",
-            "products": [p.get("name") for p in (structured.get("services_products") or []) if isinstance(p, dict)][:8]
-            if isinstance(structured, dict) else [],
-            "location": (store.store_city if store else None) or "Zimbabwe",
-        }
-        if not profile["products"]:
-            profile["products"] = [p for p in (store.products_or_services if store else []) or []][:8] or \
-                                  [structured.get("business_type") or "main offer"]
-
-        competitors, keywords, trends = [], [], []
-        try:
-            competitors = svc.find_competitors(business_type=profile["business_type"], location=profile["location"],
-                                               products=profile["products"], domain=url,
-                                               company_name=profile["company_name"])
-        except Exception as e:
-            logger.warning("[Agent] competitors failed: %s", e)
-        try:
-            keywords = svc.find_keywords(structured.get("keyword_seeds") or [profile["company_name"]], "zw",
-                                         business_type=profile["business_type"], location=profile["location"])
-        except Exception as e:
-            logger.warning("[Agent] keywords failed: %s", e)
-
-        try:
-            count = max(1, min(5, int(args.get("count") or 3)))
+            proposal_count = max(1, min(6, int(args.get("count") or 3)))
         except (TypeError, ValueError):
-            count = 3
-        angles = generate_ad_angles(profile, competitors, keywords, trends, count, content, clean_text)
-        if not angles:
-            raise ValueError("the ad pipeline returned no angles (LLM unavailable?)")
+            proposal_count = 3
+        ad_content = campaign_service._generate_ad_content(
+            evidence, url, proposal_count=proposal_count
+        )
+        if not isinstance(ad_content, dict):
+            raise ValueError("the campaign copy generator returned no ad variations")
 
         cards = []
-        for ai, a in enumerate(angles, 1):
-            for vi, v in enumerate(a.get("copy_variations") or [], 1):
+        for ai, ad_set in enumerate(ad_content.get("ad_sets") or [], 1):
+            if not isinstance(ad_set, dict):
+                continue
+            variations = ad_set.get("copy_variations") or []
+            if not variations and ad_set.get("primary_text"):
+                variations = [{
+                    "primary_text": ad_set.get("primary_text"),
+                    "headline": ad_set.get("title"),
+                    "description": ad_set.get("value_proposition"),
+                    "call_to_action": ad_set.get("call_to_action"),
+                }]
+            for vi, v in enumerate(variations, 1):
+                if not isinstance(v, dict):
+                    continue
                 cards.append({
-                    "angle": a.get("angle_name"),
+                    "angle": ad_set.get("name") or ad_set.get("title") or f"Ad angle {ai}",
                     "label": f"Copy-{chr(64 + vi)}",
-                    "primary_text": v.get("primary_text"),
-                    "headline": v.get("headline"),
-                    "description": v.get("description"),
-                    "cta": v.get("call_to_action"),
+                    "primary_text": v.get("primary_text") or ad_set.get("primary_text"),
+                    "headline": v.get("headline") or ad_set.get("title"),
+                    "description": v.get("description") or ad_set.get("value_proposition"),
+                    "cta": v.get("call_to_action") or ad_set.get("call_to_action"),
                     "optimization": v.get("optimization"),
-                    "image_direction": v.get("image_direction") or a.get("visual_direction"),
-                    "targeting_hint": v.get("targeting_hint") or {},
-                    "benefit_chips": v.get("benefit_chips") or [],
-                    "campaign_objective": a.get("campaign_objective"),
-                    "leads_the_creative": bool(a.get("leads_the_creative") and vi == 1),
+                    "image_direction": v.get("image_direction") or ad_set.get("visual_direction"),
+                    "targeting_hint": v.get("targeting_hint") or {"interests": ad_set.get("audience_tags") or []},
+                    "benefit_chips": v.get("benefit_chips") or ad_set.get("features") or [],
+                    "campaign_objective": ad_content.get("campaign_objective"),
+                    "leads_the_creative": bool(vi == 1),
                 })
+        if not cards:
+            raise ValueError("the campaign copy generator returned no usable copy variations")
         return cards, {"store_id": str(store.id) if store else None, "url": url,
-                       "angle_count": len(angles), "campaign_objective": (angles[0] or {}).get("campaign_objective")}
+                       "angle_count": len(ad_content.get("ad_sets") or []),
+                       "business_name": ad_content.get("business_name")}
 
     def _tool_generate_image(self, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         from modules.assets.service import generate_image_bytes

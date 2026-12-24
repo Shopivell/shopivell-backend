@@ -1386,9 +1386,10 @@ class CampaignService:
     #     return self._mock_ad_content(url, store_context)
 
     def _generate_ad_content(self, scraped_data: Dict[str, Any], url: str, store_context: Optional[Dict[str, Any]] = None,
-                             ad_angles: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+                             ad_angles: Optional[List[Dict[str, Any]]] = None,
+                             proposal_count: int = 3) -> Optional[Dict[str, Any]]:
         evidence = {"url": url, "content": (scraped_data.get("content") or "")[:24000]}
-        return self._generate_imported_campaign(campaign_prompt(evidence, ad_angles))
+        return self._generate_imported_campaign(campaign_prompt(evidence, ad_angles, proposal_count))
 
     def _generate_imported_campaign(self, prompt: str) -> Optional[Dict[str, Any]]:
         for client, generate in ((self.openrouter, self._generate_with_openrouter),
