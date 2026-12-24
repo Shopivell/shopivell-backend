@@ -581,6 +581,16 @@ class MarketResearchService:
                 from openai import OpenAI
 
                 model = (os.getenv("AD_RESEARCH_OPENAI_MODEL") or "gpt-4o-mini").strip()
+                default_tokens = 3200 if task == "angles" else 1200
+                token_limit_name = (
+                    "AD_RESEARCH_ANGLE_MAX_TOKENS" if task == "angles"
+                    else "AD_RESEARCH_MAX_TOKENS"
+                )
+                try:
+                    max_tokens = int(os.getenv(token_limit_name, str(default_tokens)))
+                except (TypeError, ValueError):
+                    max_tokens = default_tokens
+                max_tokens = max(256, min(max_tokens, 8192))
                 content: Any = prompt
                 if images:
                     content = [{"type": "text", "text": prompt}]
@@ -597,7 +607,7 @@ class MarketResearchService:
                         {"role": "user", "content": content},
                     ],
                     response_format={"type": "json_object"},
-                    max_tokens=1200,
+                    max_tokens=max_tokens,
                 )
                 raw = response.choices[0].message.content or ""
                 data = json.loads(raw)
