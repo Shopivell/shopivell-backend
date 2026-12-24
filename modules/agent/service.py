@@ -553,7 +553,10 @@ class AgentService:
                 store_id=str(store.id),
             )
             full = direction["prompt"]
-            ref_urls = [references[i - 1]["url"] for i in direction["reference_indices"]]
+            ref_urls = direction.get("reference_urls") or [
+                references[i - 1]["url"] for i in direction["reference_indices"]
+                if 1 <= i <= len(references)
+            ]
         else:
             bits = []
             if args.get("headline"):

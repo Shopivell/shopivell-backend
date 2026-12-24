@@ -1159,17 +1159,24 @@ async def _openai_image_edit(prompt: str, image_urls: list, size: str = "1024x10
     real brand assets instead of hallucinating a logo or uniform from text
     alone. Multipart, unlike _llm()'s JSON-only /images/generations path, so
     it's implemented separately. OpenAI direct only - no OpenRouter equivalent."""
+    import base64
     files = []
     async with httpx.AsyncClient(timeout=30.0) as client:
         for i, url in enumerate(image_urls[:3]):
             try:
-                r = await client.get(url)
-                r.raise_for_status()
-                ctype = r.headers.get("content-type", "image/png").split(";")[0]
+                if str(url).startswith("data:image/"):
+                    header, encoded = str(url).split(",", 1)
+                    ctype = header[5:].split(";", 1)[0]
+                    image_bytes = base64.b64decode(encoded, validate=True)
+                else:
+                    r = await client.get(url)
+                    r.raise_for_status()
+                    ctype = r.headers.get("content-type", "image/png").split(";")[0]
+                    image_bytes = r.content
                 ext = "png" if "png" in ctype else ("webp" if "webp" in ctype else "jpg")
-                files.append(("image[]", (f"ref_{i}.{ext}", r.content, ctype)))
+                files.append(("image[]", (f"ref_{i}.{ext}", image_bytes, ctype)))
             except Exception as e:
-                logger.warning("Could not fetch reference image %s for edit: %s", url, e)
+                logger.warning("Could not read reference image %s for edit: %s", i + 1, e)
     if not files:
         raise ValueError("no reference images could be fetched")
     data = {"model": os.getenv("AD_IMAGE_MODEL", "gpt-image-2.5-flare"), "prompt": prompt, "size": size, "n": "1"}
@@ -1354,7 +1361,10 @@ async def _dispatch_ad_creator(action: str, d: dict) -> dict:
         prompt = direction["prompt"]
         # Only the references the agent actually asked for, so the model isn't
         # handed a photo the art direction never mentions.
-        ref_urls = [references[i - 1]["url"] for i in direction["reference_indices"]]
+        ref_urls = direction.get("reference_urls") or [
+            references[i - 1]["url"] for i in direction["reference_indices"]
+            if 1 <= i <= len(references)
+        ]
 
         url = ""
         if ref_urls and OPENAI_API_KEY:

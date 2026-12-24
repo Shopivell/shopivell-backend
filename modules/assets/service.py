@@ -458,7 +458,10 @@ class AssetService:
                 references,
                 store_id=str(store_id or ""),
             )
-            ref_urls = [references[i - 1]["url"] for i in direction["reference_indices"]]
+            ref_urls = direction.get("reference_urls") or [
+                references[i - 1]["url"] for i in direction["reference_indices"]
+                if 1 <= i <= len(references)
+            ]
             image_data, error = generate_image_bytes(direction["prompt"], ref_urls or None)
             if error:
                 return None, error
