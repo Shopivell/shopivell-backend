@@ -14,17 +14,18 @@ Data sources:
   * Google autocomplete (no key)          — keyword suggestions (+ a-z expansion)
   * Keywords Everywhere (KEYWORDS_EVERYWHERE_API_KEY) — real search VOLUME/CPC by country
   * Tavily      (TAVILY_API_KEY)          — deep trend/content extraction
-  * OpenClaw gateway (ads-research agent) — all filtering, naming and extraction judgement
+  * OpenAI (configured research model) — filtering, naming and extraction judgement
+  * OpenClaw gateway — fallback when direct OpenAI is unavailable
 
 Data-source methods stay defensive: a dead source returns an empty list so one
-provider outage cannot fail an entire report. The agent calls are not: if the
-gateway is unconfigured or unreachable the caller gets 503 rather than an
-unfiltered, unjudged answer passed off as researched data. Method names mirror
-the historical agent so existing callers (the campaign scrape-stream) work
-unchanged; clean public aliases are also given.
+provider outage cannot fail an entire report. Judgement stays model-authored;
+the service does not invent replacements when both configured providers fail.
+Method names mirror the historical agent so existing callers (the campaign
+scrape-stream) work unchanged; clean public aliases are also given.
 """
 
 import hashlib
+import json
 import os
 import re
 import logging
@@ -32,6 +33,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import requests
+from fastapi import HTTPException
 
 from modules.openclaw import gateway
 
@@ -561,23 +563,83 @@ class MarketResearchService:
 
     def _agent_json(self, task: str, prompt: str, scope: str = "",
                     images: Optional[List[str]] = None) -> Dict[str, Any]:
-        """One turn of the ads-research agent on the OpenClaw gateway.
+        """Ask the configured model to make one evidence-based research judgement.
 
         `task` names the judgement (competitors/keywords/trends/website) and only
         keys the session; `scope` (the business+market) keeps one store's history
-        out of another's. The answer must be a JSON object - an empty completion,
-        a non-JSON reply or a dead gateway raises 502/503 instead of quietly
-        falling back to an unfiltered list, because an unfiltered list is exactly
-        the hardcoded guess this agent replaced.
+        out of another's. Direct OpenAI is preferred when configured. The
+        OpenClaw gateway is the fallback; neither provider is replaced with local
+        guesses or fabricated research.
         """
         digest = hashlib.sha1((scope or "market").lower().encode("utf-8")).hexdigest()[:10]
-        data = gateway.ask_json_sync(
-            "research",
-            f"{gateway.agent_id('research')}:{task}:{digest}",
-            _RESEARCH_AGENT_SYSTEM,
-            prompt,
-            images=images,
-        )
+        data = None
+        direct_error = None
+        if (os.getenv("OPENAI_API_KEY") or "").strip():
+            try:
+                from openai import OpenAI
+
+                model = (os.getenv("AD_RESEARCH_OPENAI_MODEL") or "gpt-4o-mini").strip()
+                content: Any = prompt
+                if images:
+                    content = [{"type": "text", "text": prompt}]
+                    content.extend(
+                        {"type": "image_url", "image_url": {"url": image}}
+                        for image in images if image
+                    )
+                response = OpenAI(
+                    api_key=os.getenv("OPENAI_API_KEY").strip(), timeout=45.0
+                ).chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": _RESEARCH_AGENT_SYSTEM},
+                        {"role": "user", "content": content},
+                    ],
+                    response_format={"type": "json_object"},
+                    max_tokens=1200,
+                )
+                raw = response.choices[0].message.content or ""
+                data = json.loads(raw)
+                usage = response.usage
+                if usage:
+                    try:
+                        from modules.openrouter.ai_usage_service import track_provider_usage
+                        track_provider_usage(
+                            model=model,
+                            usage={
+                                "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                                "completion_tokens": getattr(usage, "completion_tokens", 0),
+                                "total_tokens": getattr(usage, "total_tokens", 0),
+                            },
+                            agent_name="market-research",
+                            prompt_text=f"{_RESEARCH_AGENT_SYSTEM}\n\n{prompt}",
+                            completion_text=raw,
+                            request_metadata={"provider": "openai", "task": task},
+                        )
+                    except Exception as usage_error:
+                        logger.warning("[MarketResearch] OpenAI usage tracking failed: %s",
+                                       type(usage_error).__name__)
+            except Exception as exc:
+                direct_error = exc
+                logger.warning("[MarketResearch] direct OpenAI research failed for %s (%s); trying gateway",
+                               task, type(exc).__name__)
+        if data is None:
+            try:
+                data = gateway.ask_json_sync(
+                    "research",
+                    f"{gateway.agent_id('research')}:{task}:{digest}",
+                    _RESEARCH_AGENT_SYSTEM,
+                    prompt,
+                    images=images,
+                )
+            except Exception as gateway_error:
+                if direct_error is not None:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=(f"Market research providers failed for {task}: OpenAI "
+                                f"({type(direct_error).__name__}) and gateway "
+                                f"({type(gateway_error).__name__})."),
+                    ) from gateway_error
+                raise
         if not isinstance(data, dict):
             raise gateway.output_error("research", f"expected a JSON object for {task}")
         return data
