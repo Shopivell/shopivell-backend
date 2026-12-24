@@ -562,7 +562,8 @@ class MarketResearchService:
     # ---------------- the ads-research agent (all judgement lives there) -----
 
     def _agent_json(self, task: str, prompt: str, scope: str = "",
-                    images: Optional[List[str]] = None) -> Dict[str, Any]:
+                    images: Optional[List[str]] = None,
+                    system_prompt: Optional[str] = None) -> Dict[str, Any]:
         """Ask the configured model to make one evidence-based research judgement.
 
         `task` names the judgement (competitors/keywords/trends/website) and only
@@ -571,6 +572,7 @@ class MarketResearchService:
         OpenClaw gateway is the fallback; neither provider is replaced with local
         guesses or fabricated research.
         """
+        system = system_prompt or _RESEARCH_AGENT_SYSTEM
         digest = hashlib.sha1((scope or "market").lower().encode("utf-8")).hexdigest()[:10]
         data = None
         direct_error = None
@@ -591,7 +593,7 @@ class MarketResearchService:
                 ).chat.completions.create(
                     model=model,
                     messages=[
-                        {"role": "system", "content": _RESEARCH_AGENT_SYSTEM},
+                        {"role": "system", "content": system},
                         {"role": "user", "content": content},
                     ],
                     response_format={"type": "json_object"},
@@ -611,7 +613,7 @@ class MarketResearchService:
                                 "total_tokens": getattr(usage, "total_tokens", 0),
                             },
                             agent_name="market-research",
-                            prompt_text=f"{_RESEARCH_AGENT_SYSTEM}\n\n{prompt}",
+                            prompt_text=f"{system}\n\n{prompt}",
                             completion_text=raw,
                             request_metadata={"provider": "openai", "task": task},
                         )
@@ -627,7 +629,7 @@ class MarketResearchService:
                 data = gateway.ask_json_sync(
                     "research",
                     f"{gateway.agent_id('research')}:{task}:{digest}",
-                    _RESEARCH_AGENT_SYSTEM,
+                    system,
                     prompt,
                     images=images,
                 )
@@ -643,6 +645,13 @@ class MarketResearchService:
         if not isinstance(data, dict):
             raise gateway.output_error("research", f"expected a JSON object for {task}")
         return data
+
+    def ask_json(self, task: str, prompt: str, system_prompt: str,
+                 scope: str = "", images: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Public model-backed JSON call for related ad-generation steps."""
+        return self._agent_json(
+            task, prompt, scope=scope, images=images, system_prompt=system_prompt
+        )
 
     # ---------------- structured website extraction (ads-research) -------
 

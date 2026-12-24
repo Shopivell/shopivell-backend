@@ -490,7 +490,7 @@ def generate_ad_angles(profile: Dict[str, Any], competitors: List[Dict[str, Any]
     #     model=os.getenv("AD_ANGLES_MODEL", "anthropic/claude-sonnet-4.6"))
     #
 
-    from modules.openclaw import gateway
+    from modules.market_research.service import MarketResearchService
     from modules.openclaw.marketing_skill_library import marketing_system
     import hashlib
 
@@ -507,8 +507,12 @@ def generate_ad_angles(profile: Dict[str, Any], competitors: List[Dict[str, Any]
                 "Choose approaches from the supplied evidence and imported guidance; there is no fixed "
                 "psychological template.")
     scope = hashlib.sha256(json.dumps(profile, sort_keys=True, default=str).encode()).hexdigest()[:16]
-    data = gateway.ask_json_sync("research", "imported-marketing-angles:" + scope,
-        marketing_system("angles", contract), json.dumps(evidence, default=str), timeout=180.0)
+    data = MarketResearchService().ask_json(
+        "angles",
+        json.dumps(evidence, default=str),
+        system_prompt=marketing_system("angles", contract),
+        scope=scope,
+    )
 
     angles = data.get("angles") if isinstance(data, dict) else None
     if not isinstance(angles, list):
