@@ -22,7 +22,7 @@ ANGLE_FIELDS = ("angle_name", "customer_pain", "desired_outcome", "hook", "value
 
 _VARIATION_SCHEMA = {
     "approach": "the distinct creative approach chosen from the imported skills for this evidence",
-    "primary_text": "short persuasive ad copy with readable paragraphs",
+    "primary_text": "a complete 70-110 word persuasive ad in 2-3 short, mobile-readable paragraphs, with specific evidence-backed details",
     "headline": "a complete phrase that stops the scroll",
     "description": "a teaser that adds to the headline instead of repeating it",
     "call_to_action": "one of: Learn More, Sign Up, Shop Now, Get Quote, Contact Us, Book Now, Get Offer",
@@ -505,7 +505,12 @@ def generate_ad_angles(profile: Dict[str, Any], competitors: List[Dict[str, Any]
     contract = (f"Return JSON with exactly {count} angles in this shape: " + json.dumps(_SCHEMA)
                 + ". Each angle needs exactly three genuinely distinct copy_variations. "
                 "Choose approaches from the supplied evidence and imported guidance; there is no fixed "
-                "psychological template.")
+                "psychological template. Write each primary_text as 70-110 words in two or three "
+                "short paragraphs. Explain the relevant product or service, who it is for, the practical "
+                "benefit, and a clear next step. Use only facts supported by the supplied website and "
+                "business evidence; never invent user counts, testimonials, prices, capabilities, or results. "
+                "When the evidence has no statistic or testimonial, use a concrete use case or explain how "
+                "the offering fits the customer's situation. Make all three variations meaningfully distinct.")
     scope = hashlib.sha256(json.dumps(profile, sort_keys=True, default=str).encode()).hexdigest()[:16]
     data = MarketResearchService().ask_json(
         "angles",
