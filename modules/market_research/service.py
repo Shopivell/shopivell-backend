@@ -24,6 +24,7 @@ Method names mirror the historical agent so existing callers (the campaign
 scrape-stream) work unchanged; clean public aliases are also given.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -700,7 +701,7 @@ class MarketResearchService:
             # Never profile a challenge page — that's how naivas.online became an
             # "online retail store" selling electronics.
             logger.info("[MarketResearch] %s returned a bot-check page; using fallback text", url)
-            content = self._fetch_text_fallback(url) if url else ""
+            content = await asyncio.to_thread(self._fetch_text_fallback, url) if url else ""
         if not content:
             return {}
         prompt = (
@@ -721,7 +722,11 @@ class MarketResearchService:
             "city/country, generic categories, never model or own-brand names). "
             "Return ONLY JSON."
         )
-        data = self._agent_json("website", prompt, scope=urlparse(url).netloc or url)
+        # _agent_json uses synchronous model clients. Keep its network wait off
+        # FastAPI's event loop so the surrounding SSE route can emit heartbeats.
+        data = await asyncio.to_thread(
+            self._agent_json, "website", prompt, scope=urlparse(url).netloc or url
+        )
         if isinstance(data, dict):
             sp = data.get("services_products") or []
             norm = []

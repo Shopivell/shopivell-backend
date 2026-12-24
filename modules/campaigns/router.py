@@ -435,7 +435,9 @@ async def scrape_url_stream(
             await asyncio.sleep(0.1)
 
             # Scrape the URL
-            scraped_data = service._scrape_website(url)
+            # Website scraping performs several synchronous network calls. Run it
+            # off the event loop so the SSE wrapper can continue sending keepalives.
+            scraped_data = await asyncio.to_thread(service._scrape_website, url)
 
             if not scraped_data:
                 yield f"data: {json.dumps({'event': 'error', 'message': 'Failed to scrape URL - no data returned'})}\n\n"
@@ -547,7 +549,9 @@ async def scrape_url_stream(
             yield f"data: {json.dumps({'event': 'progress', 'stage': 'generating', 'message': 'Generating ad content with AI...', 'percentage': 55})}\n\n"
             await asyncio.sleep(0.1)
 
-            ad_content = service._generate_ad_content(scraped_data, url)
+            # The model clients used by this legacy campaign service are synchronous.
+            # Offload them so a slow response does not freeze the SSE connection.
+            ad_content = await asyncio.to_thread(service._generate_ad_content, scraped_data, url)
 
             if not ad_content:
                 yield f"data: {json.dumps({'event': 'error', 'message': 'Failed to generate ad content'})}\n\n"
@@ -974,8 +978,34 @@ async def scrape_url_stream(
             logger.exception("Campaign URL analysis failed for store %s and URL %s", store_id, url)
             yield f"data: {json.dumps({'event': 'error', 'message': str(e)})}\n\n"
 
+    async def keepalive_generator() -> AsyncGenerator[str, None]:
+        """Send SSE comments while a scrape/model/research stage is still running."""
+        generator = event_generator()
+        pending = None
+        try:
+            while True:
+                if pending is None:
+                    pending = asyncio.create_task(generator.__anext__())
+                done, _ = await asyncio.wait({pending}, timeout=15)
+                if not done:
+                    # Comments are ignored by the UI parser but keep proxies and
+                    # browsers from treating a slow analysis as a dead connection.
+                    yield ": keep-alive\n\n"
+                    continue
+                try:
+                    chunk = pending.result()
+                except StopAsyncIteration:
+                    break
+                pending = None
+                yield chunk
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            await generator.aclose()
+
     return StreamingResponse(
-        event_generator(),
+        keepalive_generator(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
