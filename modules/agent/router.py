@@ -17,6 +17,61 @@ from modules.agent import tool_registry
 
 agent_router = APIRouter(prefix="/api/agent", tags=["agent"])
 
+
+def _active_store_uuid(current_user: CurrentUser) -> Optional[uuid.UUID]:
+    """Return the store selected in the auth token, if one is selected."""
+    if not current_user.store_id:
+        return None
+    try:
+        return uuid.UUID(str(current_user.store_id))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=403, detail="Invalid active store")
+
+
+def _resolve_store_scope(db: Session, current_user: CurrentUser,
+                         requested_store_id: Optional[str] = None) -> Optional[uuid.UUID]:
+    """Resolve an authorized store scope; an active token cannot be overridden."""
+    active_store_id = _active_store_uuid(current_user)
+    requested = None
+    if requested_store_id:
+        try:
+            requested = uuid.UUID(str(requested_store_id))
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Invalid store_id")
+    if active_store_id:
+        if requested and requested != active_store_id:
+            raise HTTPException(status_code=403, detail="Select this store before opening its agent chats")
+        return active_store_id
+    if not requested:
+        return None
+
+    from modules.stores.models import Store
+    from modules.users.models import StoreMember
+    user_id = uuid.UUID(str(current_user.id))
+    store = db.query(Store).filter(Store.id == requested).first()
+    member = db.query(StoreMember).filter(
+        StoreMember.store_id == requested,
+        StoreMember.user_id == user_id,
+        StoreMember.is_active.is_(True),
+    ).first()
+    if not store or (store.owner_id != user_id and not member):
+        raise HTTPException(status_code=403, detail="You do not have access to this store")
+    return requested
+
+
+def _conversation_for_user(db: Session, conversation_id: uuid.UUID,
+                           current_user: CurrentUser, *, allow_team_read: bool = False) -> AgentConversation:
+    """Find a conversation only inside the user's currently selected store."""
+    store_id = _active_store_uuid(current_user)
+    q = db.query(AgentConversation).filter(AgentConversation.id == conversation_id)
+    q = q.filter(AgentConversation.store_id == store_id if store_id else AgentConversation.store_id.is_(None))
+    conv = q.filter(AgentConversation.user_id == current_user.id).first()
+    if not conv and allow_team_read and store_id:
+        conv = q.first()
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conv
+
 # Token packages (demo top-up; swap for a payment provider webhook later).
 TOKEN_PACKAGES = [
     {"id": "micro", "tokens": 2_500, "price_usd": 1, "label": "Mini"},
@@ -159,17 +214,25 @@ class CancelActionRequest(BaseModel):
 
 
 @agent_router.get("/conversations", response_model=List[ConversationOut])
-async def list_conversations(scope: str = "me", current_user: CurrentUser = Depends(get_current_user),
+async def list_conversations(scope: str = "me", store_id: Optional[str] = None,
+                             current_user: CurrentUser = Depends(get_current_user),
                              db: Session = Depends(get_db)):
-    """scope=me: the user's own chats. scope=team: chats other people started in the same store."""
+    """List agent chats for one store only.
+
+    The active store from the signed-in token is authoritative. This prevents a
+    caller from selecting another tenant's conversation history by query string.
+    """
+    active_store_id = _resolve_store_scope(db, current_user, store_id)
+
     q = db.query(AgentConversation)
     if scope == "team":
-        if not current_user.store_id:
+        if not active_store_id:
             return []
-        q = q.filter(AgentConversation.store_id == uuid.UUID(str(current_user.store_id)),
+        q = q.filter(AgentConversation.store_id == active_store_id,
                      AgentConversation.user_id != current_user.id)
     else:
-        q = q.filter(AgentConversation.user_id == current_user.id)
+        q = q.filter(AgentConversation.user_id == current_user.id,
+                     AgentConversation.store_id == active_store_id if active_store_id else AgentConversation.store_id.is_(None))
     convs = q.order_by(AgentConversation.updated_at.desc()).limit(100).all()
     out = []
     for c in convs:
@@ -186,7 +249,7 @@ async def list_conversations(scope: str = "me", current_user: CurrentUser = Depe
 async def create_conversation(store_id: Optional[str] = None,
                               current_user: CurrentUser = Depends(get_current_user),
                               db: Session = Depends(get_db)):
-    sid = store_id or current_user.store_id
+    sid = _resolve_store_scope(db, current_user, store_id)
     conv = AgentConversation(user_id=current_user.id,
                              store_id=uuid.UUID(str(sid)) if sid else None)
     db.add(conv)
@@ -202,11 +265,7 @@ async def create_conversation(store_id: Optional[str] = None,
 async def delete_conversation(conversation_id: uuid.UUID,
                               current_user: CurrentUser = Depends(get_current_user),
                               db: Session = Depends(get_db)):
-    conv = (db.query(AgentConversation)
-            .filter(AgentConversation.id == conversation_id, AgentConversation.user_id == current_user.id)
-            .first())
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _conversation_for_user(db, conversation_id, current_user)
     db.delete(conv)
     db.commit()
     return {"ok": True}
@@ -216,15 +275,8 @@ async def delete_conversation(conversation_id: uuid.UUID,
 async def get_messages(conversation_id: uuid.UUID,
                        current_user: CurrentUser = Depends(get_current_user),
                        db: Session = Depends(get_db)):
-    conv = (db.query(AgentConversation)
-            .filter(AgentConversation.id == conversation_id, AgentConversation.user_id == current_user.id)
-            .first())
-    if not conv and current_user.store_id:   # teammates can read (not write) chats from their own store
-        conv = (db.query(AgentConversation)
-                .filter(AgentConversation.id == conversation_id,
-                        AgentConversation.store_id == uuid.UUID(str(current_user.store_id))).first())
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    # Teammates may read one another's threads within this store only.
+    conv = _conversation_for_user(db, conversation_id, current_user, allow_team_read=True)
     msgs = (db.query(AgentMessage)
             .filter(AgentMessage.conversation_id == conv.id)
             .order_by(AgentMessage.created_at.asc()).all())
@@ -237,11 +289,7 @@ async def message_feedback(conversation_id: uuid.UUID, message_id: uuid.UUID, re
                            current_user: CurrentUser = Depends(get_current_user),
                            db: Session = Depends(get_db)):
     """Persist response feedback in conversation history for future agent turns."""
-    conv = (db.query(AgentConversation)
-            .filter(AgentConversation.id == conversation_id, AgentConversation.user_id == current_user.id)
-            .first())
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _conversation_for_user(db, conversation_id, current_user)
     msg = (db.query(AgentMessage)
            .filter(AgentMessage.id == message_id, AgentMessage.conversation_id == conv.id,
                    AgentMessage.role == "assistant")
@@ -262,12 +310,7 @@ async def message_feedback(conversation_id: uuid.UUID, message_id: uuid.UUID, re
 async def get_conversation_memory(conversation_id: uuid.UUID,
                                   current_user: CurrentUser = Depends(get_current_user),
                                   db: Session = Depends(get_db)):
-    conv = db.query(AgentConversation).filter(
-        AgentConversation.id == conversation_id,
-        AgentConversation.user_id == current_user.id,
-    ).first()
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _conversation_for_user(db, conversation_id, current_user)
     q = db.query(AgentMessage).filter(AgentMessage.conversation_id == conv.id)
     if conv.memory_cleared_at:
         q = q.filter(AgentMessage.created_at > conv.memory_cleared_at)
@@ -282,12 +325,7 @@ async def clear_conversation_memory(conversation_id: uuid.UUID,
                                     current_user: CurrentUser = Depends(get_current_user),
                                     db: Session = Depends(get_db)):
     from datetime import datetime
-    conv = db.query(AgentConversation).filter(
-        AgentConversation.id == conversation_id,
-        AgentConversation.user_id == current_user.id,
-    ).first()
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _conversation_for_user(db, conversation_id, current_user)
     conv.memory_cleared_at = datetime.utcnow()
     db.commit()
     return {"messages": [], "cleared_at": conv.memory_cleared_at.isoformat()}
@@ -372,9 +410,10 @@ async def confirm_action(req: ConfirmActionRequest, request: Request,
     proposal_msg = None
     proposal_parts = None
     if req.conversation_id and req.proposal_message_id is not None and req.proposal_index is not None:
+        scoped_conv = _conversation_for_user(db, uuid.UUID(req.conversation_id), current_user)
         proposal_msg = (db.query(AgentMessage).join(AgentConversation)
                         .filter(AgentMessage.id == uuid.UUID(req.proposal_message_id),
-                                AgentConversation.id == uuid.UUID(req.conversation_id),
+                                AgentConversation.id == scoped_conv.id,
                                 AgentConversation.user_id == current_user.id).first())
         if not proposal_msg:
             raise HTTPException(status_code=404, detail="Action proposal not found")
@@ -457,9 +496,10 @@ async def confirm_action(req: ConfirmActionRequest, request: Request,
 async def cancel_action(req: CancelActionRequest,
                         current_user: CurrentUser = Depends(get_current_user),
                         db: Session = Depends(get_db)):
+    scoped_conv = _conversation_for_user(db, uuid.UUID(req.conversation_id), current_user)
     msg = (db.query(AgentMessage).join(AgentConversation)
            .filter(AgentMessage.id == uuid.UUID(req.proposal_message_id),
-                   AgentConversation.id == uuid.UUID(req.conversation_id),
+                   AgentConversation.id == scoped_conv.id,
                    AgentConversation.user_id == current_user.id).first())
     if not msg:
         raise HTTPException(status_code=404, detail="Action proposal not found")
@@ -480,11 +520,7 @@ async def cancel_action(req: CancelActionRequest,
 async def cancel_active_turn(conversation_id: uuid.UUID,
                              current_user: CurrentUser = Depends(get_current_user),
                              db: Session = Depends(get_db)):
-    conv = (db.query(AgentConversation)
-            .filter(AgentConversation.id == conversation_id, AgentConversation.user_id == current_user.id)
-            .first())
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _conversation_for_user(db, conversation_id, current_user)
     from modules.agent.turns import cancel_turn
     return {"cancelled": cancel_turn(str(current_user.id), str(conversation_id))}
 
@@ -495,9 +531,13 @@ def chat(conversation_id: uuid.UUID, req: ChatRequest, request: Request,
          db: Session = Depends(get_db)):
     if not req.message or not req.message.strip():
         raise HTTPException(status_code=400, detail="Message is required")
+    store_id = _resolve_store_scope(db, current_user, req.store_id)
+    conv = _conversation_for_user(db, conversation_id, current_user)
+    if conv.store_id != store_id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     from modules.agent.turns import begin_turn, finish_turn
     turn_event = begin_turn(str(current_user.id), str(conversation_id))
-    svc = AgentService(db, current_user.id, req.store_id or current_user.store_id,
+    svc = AgentService(db, current_user.id, str(store_id) if store_id else None,
                        request.headers.get("authorization"), cancel_event=turn_event)
     try:
         result = svc.chat(conversation_id, req.message.strip())
