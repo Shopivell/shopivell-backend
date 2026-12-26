@@ -13,6 +13,11 @@ class Product(Base):
     store_id: Mapped[PG_UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("stores.id"), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Search metadata is optional; storefront pages derive safe defaults from the
+    # product title and description when a merchant leaves these blank.
+    seo_title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    seo_description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    seo_slug: Mapped[Optional[str]] = mapped_column(String(180), nullable=True, index=True)
     category: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     branch: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     # Branch catalogues may state only yes/no rather than a stock count.

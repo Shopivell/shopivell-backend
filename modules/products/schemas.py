@@ -9,6 +9,9 @@ class ProductBase(BaseModel):
     
     title: str
     description: Optional[str] = None
+    seo_title: Optional[str] = None
+    seo_description: Optional[str] = None
+    seo_slug: Optional[str] = None
     category: Optional[str] = None
     branch: Optional[str] = None
     in_stock: Optional[bool] = None
@@ -46,6 +49,9 @@ class ProductUpdate(BaseModel):
     
     title: Optional[str] = None
     description: Optional[str] = None
+    seo_title: Optional[str] = None
+    seo_description: Optional[str] = None
+    seo_slug: Optional[str] = None
     category: Optional[str] = None
     branch: Optional[str] = None
     in_stock: Optional[bool] = None

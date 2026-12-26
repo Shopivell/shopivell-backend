@@ -3,6 +3,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from typing import Optional, List
 import uuid
+import re
+import unicodedata
 import shutil
 import csv
 import io
@@ -20,6 +22,28 @@ from modules.products.schemas import (
 from utils.cache import cache, CacheConfig, generate_cache_key, cache_invalidator as invalidator
 from utils.jwt_auth import get_current_user_optional
 from modules.users.access import require_store_capability
+
+
+def _seo_slug(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", normalized.lower())).strip("-")[:160].rstrip("-")
+
+
+def _unique_product_seo_slug(db: Session, store_id, requested: str, product_id=None) -> str:
+    base = _seo_slug(requested) or "product"
+    candidate = base
+    if product_id is not None:
+        conflict = db.query(Product.id).filter(
+            Product.store_id == store_id, Product.seo_slug == candidate, Product.id != product_id
+        ).first()
+    else:
+        conflict = db.query(Product.id).filter(
+            Product.store_id == store_id, Product.seo_slug == candidate
+        ).first()
+    if conflict:
+        suffix = str(product_id).replace("-", "")[:8] if product_id else uuid.uuid4().hex[:8]
+        candidate = f"{base[:150].rstrip('-')}-{suffix}"
+    return candidate
 
 
 async def _authorize_products_request(request: Request, db: Session = Depends(get_db),
@@ -957,6 +981,9 @@ async def create_product(product_data: ProductCreate, db: Session = Depends(get_
         db_product = Product(**product_dict)
         db.add(db_product)
         db.flush()
+        db_product.seo_slug = _unique_product_seo_slug(
+            db, db_product.store_id, db_product.seo_slug or db_product.title, db_product.id
+        )
         sync_product_to_bot(db, db_product)
         
         # Handle collections if provided
@@ -1006,10 +1033,16 @@ async def update_product(
         update_data = product_data.model_dump(exclude_unset=True)
         
         # Convert empty strings to None for nullable fields
-        nullable_fields = ['description', 'category', 'type', 'vendor', 'tags', 'barcode', 'image_url', 'image_path']
+        nullable_fields = [
+            'description', 'seo_title', 'seo_description', 'seo_slug', 'category', 'type',
+            'vendor', 'tags', 'barcode', 'image_url', 'image_path'
+        ]
         for field in nullable_fields:
             if field in update_data and update_data[field] == '':
                 update_data[field] = None
+
+        old_title = db_product.title
+        old_slug = db_product.seo_slug
         
         # Handle SKU specifically
         if 'sku' in update_data and (not update_data['sku'] or update_data['sku'].strip() == ''):
@@ -1031,6 +1064,13 @@ async def update_product(
         # Update fields
         for field, value in update_data.items():
             setattr(db_product, field, value)
+        if 'seo_slug' in update_data or (
+            'title' in update_data and (not old_slug or old_slug == _seo_slug(old_title))
+        ):
+            requested_slug = update_data.get('seo_slug') or db_product.title
+            db_product.seo_slug = _unique_product_seo_slug(
+                db, db_product.store_id, requested_slug, db_product.id
+            )
         if 'quantity' in update_data and 'available' not in update_data and 'on_hand' not in update_data:
             db_product.available = update_data['quantity']
             db_product.on_hand = update_data['quantity']

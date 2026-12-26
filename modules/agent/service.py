@@ -143,7 +143,9 @@ def _marketing_guidance(message: str) -> str:
         return "\n\nCorey and Ryze methodology for this request:\n" + named
     low = message.lower()
     task = None
-    if any(word in low for word in ("image", "visual", "creative")):
+    if any(word in low for word in ("seo", "search engine", "organic search", "search ranking")):
+        task = "seo"
+    elif any(word in low for word in ("image", "visual", "creative")):
         task = "image"
     elif any(word in low for word in ("copy", "headline", "caption")):
         task = "ad_copy"

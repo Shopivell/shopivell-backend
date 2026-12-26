@@ -64,6 +64,11 @@ _SECTIONS = {
         ("corey", "ads", "Before Starting", 2500),
         ("ryze", "meta-ads-audit", "Process", 3000),
     ),
+    "seo": (
+        ("corey", "seo-audit", "Audit Framework", 2600),
+        ("ryze", "ai-visibility-audit", "How it works", 900),
+        ("ryze", "landing-page-audit", "How it works", 900),
+    ),
 }
 
 
