@@ -108,6 +108,10 @@ def _store_payload(store: Store, product_count: Optional[int] = None, slug: Opti
         "delivery_fee": store.delivery_fee,
         "contipay_enabled": contipay_enabled,
         "payment_options": contipay_options,
+        # Store subscription updates these flags when a plan is activated. The
+        # public storefront uses them to apply the correct white-label footer.
+        "shopivell_branding": bool(enabled_features.get("shopivell_branding", True)),
+        "custom_branding": bool(enabled_features.get("custom_branding", False)),
         "product_count": product_count if product_count is not None else 0,
     }
 
