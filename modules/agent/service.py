@@ -99,6 +99,8 @@ SYSTEM_HINT = (
     "campaign_analytics for Shopivell's saved metric rows. Keep the sources and date windows distinct. "
     "Never present internal campaign setup rows as performance insights. If the connected ad account has no "
     "published campaigns or no metrics, state that clearly and do not invent zeros or other measurements. "
+    "For website traffic and on-site behavior, use google_analytics_report when the store has a connected GA4 property; "
+    "keep GA4 sessions, visitors, page views, purchases and revenue distinct from Meta/Zernio ad metrics and Shopivell order data. "
     "Use campaign_insights only for a specific platform campaign when the user names one. "
     "For campaign creation, use the selected store context and propose create_campaign for confirmation. "
     "If the user names a product, read that store's product catalogue first and use real product details. "

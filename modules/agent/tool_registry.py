@@ -225,6 +225,12 @@ TOOLS: List[Tool] = [
 
     # ---------------- analytics and account ----------------
     _t("product_analytics", "analytics", "Product performance overview. {store_id?}", path="/analytics/products/{store_id}/overview"),
+    _t("google_analytics_report", "analytics", "Live website analytics from the selected GA4 property connected to this store. "
+       "Returns sessions, users, page views, event count, ecommerce purchases, revenue, and traffic channels for the "
+       "last 1-365 days. Use for website traffic and on-site behavior; this is separate from Meta/Zernio ad results and "
+       "Shopivell order analytics. If no GA4 connection/property is set, tell the user to connect Google Analytics in "
+       "Settings → Integrations. {store_id?, days?: 1-365}",
+       path="/integrations/stores/{store_id}/google_analytics/report"),
     _t("notifications", "account", "Recent notifications. {store_id?}", path="/notifications/store/{store_id}", root="/v1"),
 ]
 
@@ -261,7 +267,8 @@ GROUP_WORDS = {
     "orders": "order invoice sale delivery status", "customers": "customer client segment lead contact",
     "campaigns": "campaign ad ads budget optimi scale metric report fatigue performance result roas",
     "whatsapp": "whatsapp message chat bot faq assistant", "social": "facebook instagram page social meta connect link account post",
-    "website": "website site domain deploy builder", "analytics": "analytic insight overview trend", "account": "notification alert",
+    "website": "website site domain deploy builder", "analytics": "analytic insight overview trend ga4 google traffic sessions visitors conversion channels",
+    "account": "notification alert",
 }
 
 

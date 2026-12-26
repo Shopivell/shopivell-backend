@@ -32,7 +32,7 @@ from utils.jwt_auth import JWTConfig
 logger = logging.getLogger(__name__)
 integrations_router = APIRouter(prefix="/api/integrations", tags=["Store integrations"])
 
-PROVIDERS = {"quickbooks", "google_calendar"}
+PROVIDERS = {"quickbooks", "google_calendar", "google_analytics"}
 INTUIT_AUTH = "https://appcenter.intuit.com/connect/oauth2"
 INTUIT_TOKEN = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
 INTUIT_REVOKE = "https://developer.api.intuit.com/v2/oauth2/tokens/revoke"
@@ -40,6 +40,8 @@ GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 GOOGLE_REVOKE = "https://oauth2.googleapis.com/revoke"
 GOOGLE_CALENDAR_API = "https://www.googleapis.com/calendar/v3"
+GOOGLE_ANALYTICS_ADMIN_API = "https://analyticsadmin.googleapis.com/v1alpha"
+GOOGLE_ANALYTICS_DATA_API = "https://analyticsdata.googleapis.com/v1beta"
 INTUIT_API_BASE = "https://sandbox-quickbooks.api.intuit.com" if os.getenv("QUICKBOOKS_ENVIRONMENT", "sandbox").lower() == "sandbox" else "https://quickbooks.api.intuit.com"
 
 
@@ -55,6 +57,7 @@ class IntegrationStatus(BaseModel):
     connected: bool
     account_name: str | None = None
     account_id: str | None = None
+    property_id: str | None = None
     last_sync_at: datetime | None = None
     last_error: str | None = None
 
@@ -68,16 +71,37 @@ class SyncResult(BaseModel):
     message: str
 
 
+class GoogleAnalyticsPropertySelection(BaseModel):
+    property_id: str
+
+
+def _google_provider(provider: str) -> bool:
+    return provider in {"google_calendar", "google_analytics"}
+
+
 def _client_id(provider: str) -> str:
-    return (os.getenv("INTUIT_CLIENT_ID") if provider == "quickbooks" else os.getenv("GOOGLE_CALENDAR_CLIENT_ID")) or ""
+    if provider == "quickbooks":
+        return os.getenv("INTUIT_CLIENT_ID") or ""
+    if provider == "google_analytics":
+        return os.getenv("GOOGLE_ANALYTICS_CLIENT_ID") or os.getenv("GOOGLE_CALENDAR_CLIENT_ID") or ""
+    return os.getenv("GOOGLE_CALENDAR_CLIENT_ID") or ""
 
 
 def _client_secret(provider: str) -> str:
-    return (os.getenv("INTUIT_CLIENT_SECRET") if provider == "quickbooks" else os.getenv("GOOGLE_CALENDAR_CLIENT_SECRET")) or ""
+    if provider == "quickbooks":
+        return os.getenv("INTUIT_CLIENT_SECRET") or ""
+    if provider == "google_analytics":
+        return os.getenv("GOOGLE_ANALYTICS_CLIENT_SECRET") or os.getenv("GOOGLE_CALENDAR_CLIENT_SECRET") or ""
+    return os.getenv("GOOGLE_CALENDAR_CLIENT_SECRET") or ""
 
 
 def _redirect_uri(provider: str) -> str:
-    configured = os.getenv("INTUIT_REDIRECT_URI") if provider == "quickbooks" else os.getenv("GOOGLE_CALENDAR_REDIRECT_URI")
+    if provider == "quickbooks":
+        configured = os.getenv("INTUIT_REDIRECT_URI")
+    elif provider == "google_analytics":
+        configured = os.getenv("GOOGLE_ANALYTICS_REDIRECT_URI")
+    else:
+        configured = os.getenv("GOOGLE_CALENDAR_REDIRECT_URI")
     if configured:
         return configured
     api_base = os.getenv("PUBLIC_API_URL", "https://api.shopivell.com").rstrip("/")
@@ -189,6 +213,7 @@ async def list_store_integrations(store_id: UUID, db: Session = Depends(get_db),
     return [IntegrationStatus(provider=provider, configured=_configured(provider), connected=provider in rows,
         account_name=rows[provider].external_account_name if provider in rows else None,
         account_id=rows[provider].external_account_id if provider in rows else None,
+        property_id=(rows[provider].sync_state or {}).get("property_id") if provider in rows else None,
         last_sync_at=rows[provider].last_sync_at if provider in rows else None,
         last_error=rows[provider].last_error if provider in rows else None) for provider in sorted(PROVIDERS)]
 
@@ -209,7 +234,9 @@ async def start_connection(store_id: UUID, provider: str, db: Session = Depends(
         params = {**common, "scope": "openid profile email com.intuit.quickbooks.accounting"}
         url = f"{INTUIT_AUTH}?{urlencode(params)}"
     else:
-        params = {**common, "scope": "openid email https://www.googleapis.com/auth/calendar.events.owned",
+        google_scope = ("https://www.googleapis.com/auth/analytics.readonly" if provider == "google_analytics"
+                        else "https://www.googleapis.com/auth/calendar.events.owned")
+        params = {**common, "scope": f"openid email {google_scope}",
             "access_type": "offline", "include_granted_scopes": "true", "prompt": "consent"}
         url = f"{GOOGLE_AUTH}?{urlencode(params)}"
     return OAuthUrlResponse(authorization_url=url, provider=provider, store_id=str(store_id))
@@ -247,7 +274,7 @@ async def oauth_callback(provider: str, code: str | None = None, state: str | No
                     company = info.json().get("CompanyInfo", {})
                     account_name = company.get("CompanyName")
                     external_id = str(company.get("Id") or realmId)
-            elif provider == "google_calendar":
+            elif _google_provider(provider):
                 identity = await client.get("https://openidconnect.googleapis.com/v1/userinfo", headers={"Authorization": f"Bearer {tokens['access_token']}"})
                 if identity.is_success:
                     profile = identity.json()
@@ -289,6 +316,97 @@ async def disconnect(store_id: UUID, provider: str, db: Session = Depends(get_db
     db.delete(row)
     db.commit()
     return {"status": "disconnected"}
+
+
+@integrations_router.get("/stores/{store_id}/google_analytics/properties")
+async def list_google_analytics_properties(store_id: UUID, db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    """List GA4 properties visible to this store's connected Google account."""
+    _store_access(db, store_id, user)
+    row = _integration(db, store_id, "google_analytics")
+    token = await _access_token(row, "google_analytics", db)
+    properties: list[dict[str, str]] = []
+    page_token: str | None = None
+    async with httpx.AsyncClient(timeout=25) as client:
+        for _ in range(20):
+            params: dict[str, Any] = {"pageSize": 200}
+            if page_token:
+                params["pageToken"] = page_token
+            response = await client.get(f"{GOOGLE_ANALYTICS_ADMIN_API}/accountSummaries", headers={"Authorization": f"Bearer {token}"}, params=params)
+            if response.status_code >= 400:
+                logger.warning("GA4 property listing failed for store=%s status=%s", store_id, response.status_code)
+                raise HTTPException(status_code=502, detail="Google Analytics could not list properties. Confirm the Analytics Admin API is enabled and this Google account can access the property.")
+            payload = response.json()
+            for account in payload.get("accountSummaries", []):
+                for prop in account.get("propertySummaries", []):
+                    raw_id = str(prop.get("property", "")).removeprefix("properties/")
+                    if raw_id.isdigit():
+                        properties.append({"property_id": raw_id, "display_name": str(prop.get("displayName") or raw_id),
+                                           "account_name": str(account.get("displayName") or "Google Analytics account")})
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+    return {"properties": properties}
+
+
+@integrations_router.put("/stores/{store_id}/google_analytics/property")
+async def select_google_analytics_property(store_id: UUID, selection: GoogleAnalyticsPropertySelection,
+                                           db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    _store_access(db, store_id, user)
+    prop_id = selection.property_id.removeprefix("properties/").strip()
+    if not prop_id.isdigit():
+        raise HTTPException(status_code=422, detail="property_id must be a GA4 numeric property ID")
+    row = _integration(db, store_id, "google_analytics")
+    row.sync_state = {**(row.sync_state or {}), "property_id": prop_id}
+    row.updated_at = datetime.utcnow()
+    row.last_error = None
+    db.commit()
+    return {"provider": "google_analytics", "property_id": prop_id, "status": "selected"}
+
+
+@integrations_router.get("/stores/{store_id}/google_analytics/report")
+async def google_analytics_report(store_id: UUID, days: int = Query(default=30, ge=1, le=365),
+                                  db: Session = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    """Fetch live aggregate and channel data from the selected GA4 property."""
+    _store_access(db, store_id, user)
+    row = _integration(db, store_id, "google_analytics")
+    property_id = str((row.sync_state or {}).get("property_id") or "")
+    if not property_id.isdigit():
+        raise HTTPException(status_code=409, detail="Select a Google Analytics property for this store before loading reports")
+    token = await _access_token(row, "google_analytics", db)
+    body = {
+        "dateRanges": [{"startDate": f"{days}daysAgo", "endDate": "today"}],
+        "dimensions": [{"name": "sessionDefaultChannelGroup"}],
+        "metrics": [{"name": name} for name in ("sessions", "totalUsers", "screenPageViews", "eventCount", "ecommercePurchases", "totalRevenue")],
+        "metricAggregations": ["TOTAL"],
+        "limit": 20,
+    }
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(f"{GOOGLE_ANALYTICS_DATA_API}/properties/{property_id}:runReport",
+                                     headers={"Authorization": f"Bearer {token}"}, json=body)
+    if response.status_code >= 400:
+        logger.warning("GA4 report failed for store=%s property=%s status=%s", store_id, property_id, response.status_code)
+        raise HTTPException(status_code=502, detail="Google Analytics could not return this report. Check property access and that the Google Analytics Data API is enabled.")
+    payload = response.json()
+    metric_names = [item.get("name", "") for item in payload.get("metricHeaders", [])]
+    def metric_values(values: list[dict[str, Any]]) -> dict[str, float]:
+        result: dict[str, float] = {}
+        for name, item in zip(metric_names, values):
+            try:
+                result[name] = float(item.get("value", 0))
+            except (TypeError, ValueError):
+                result[name] = 0.0
+        return result
+
+    totals_rows = payload.get("totals", [])
+    totals = metric_values(totals_rows[0].get("metricValues", [])) if totals_rows else {}
+    channels = []
+    for report_row in payload.get("rows", []):
+        dimensions = report_row.get("dimensionValues", [])
+        channels.append({"channel": dimensions[0].get("value", "Unassigned") if dimensions else "Unassigned",
+                         "metrics": metric_values(report_row.get("metricValues", []))})
+    return {"provider": "google_analytics", "property_id": property_id, "days": days,
+            "start_date": f"{days}daysAgo", "end_date": "today", "metrics": totals, "channels": channels,
+            "fetched_at": datetime.now(timezone.utc).isoformat()}
 
 
 async def _qbo_request(client: httpx.AsyncClient, method: str, url: str, token: str, **kwargs: Any) -> httpx.Response:
