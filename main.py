@@ -31,6 +31,7 @@ from modules.reviews.models import *  # Review models (depends on User, Store)
 from modules.business.models import *  # Business models (Facebook, Instagram)
 from modules.openrouter.models import *  # AI usage tracking models
 from modules.agent.models import *  # Agent chat conversations/messages
+from modules.integrations.models import *  # Store-scoped OAuth connections
 # from modules.micro_strategy.models import *  # REMOVED - Replaced by OpenClaw
 from modules.jobs.models import *  # BackgroundJob (durable job queue)
 
@@ -80,6 +81,7 @@ from modules.openrouter.router import ai_usage_router
 from modules.openclaw.router import openclaw_router
 from modules.marketing_events.router import marketing_events_router
 from modules.agent.router import agent_router
+from modules.integrations.router import integrations_router
 from fastapi.middleware.cors import CORSMiddleware
 
 # Initialize the database
@@ -189,6 +191,7 @@ app.include_router(ai_usage_router, prefix="/v1")
 app.include_router(openclaw_router, prefix="/v1")  # OpenClaw - AI ad management via Zernio
 app.include_router(marketing_events_router, prefix="/v1")
 app.include_router(agent_router, prefix="/v1")  # Shopivell agent chat (tools: campaigns, images, links)
+app.include_router(integrations_router, prefix="/v1")
 
 # Mount static files for local asset uploads
 uploads_dir = Path("uploads/assets")

@@ -118,6 +118,7 @@ def init_db():
     from modules.delivery import models as delivery_models
     from modules.procurement import models as procurement_models
     from modules.optimizer import models as optimizer_models
+    from modules.integrations import models as integrations_models
 
     Base.metadata.create_all(bind=engine)
 
